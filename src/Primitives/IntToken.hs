@@ -7,7 +7,7 @@ module Primitives.IntToken
     , input
     , assume
     , split
-    , ensure
+    , Assertion(ensure)
     , checkProof
     , runProof
     , (==), (/=), (<), (<=), (>), (>=)

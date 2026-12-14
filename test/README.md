@@ -6,10 +6,11 @@ dependencies; Z3 is a separate executable.
 From the repository root:
 
 ```sh
-make run                 # Build and run the example in the root Main.hs
-make test                # Run all regression tests
-make test CASE=IntToken  # Run every test for IntToken
-make list-tests          # List the available test objects
+make run                    # Build and run the example in the root Main.hs
+make test                   # Run all regression tests
+make test CASE=IntToken     # Run every test for IntToken
+make test CASE=StringToken  # Run every test for StringToken
+make list-tests             # List the available test objects
 ```
 
 The root Makefile delegates testing to `test/Makefile`. You can also invoke it
@@ -17,9 +18,10 @@ directly with `make -C test test CASE=IntToken`. `CASE` selects an object, not
 an individual test such as `split`.
 
 `Primitives/IntTokenSpec.hs` contains focused regression tests.
-`Primitives/IntTokenScenarios.hs` contains complete proof scenarios, starting
-with the addition and split checks from the root `Main.hs`. Both run under
-the `IntToken` object; the root example remains available for experiments.
+`Primitives/IntTokenScenarios.hs` contains complete proof scenarios, including
+the integer addition and split checks. Both run under the `IntToken` object.
+`Primitives/StringTokenSpec.hs` tests symbolic lengths, slicing and string
+equality. The root `Main.hs` remains available for experiments.
 
 Run `cabal update` first if Cabal does not have a package index yet.
 
@@ -39,3 +41,15 @@ and its guard as premises for subsequent assertions.
 `checkProof` returns one result per assertion in source order, distinguishing
 counterexamples, unreachable branches, inconsistent premises, and inconclusive
 checks. `runProof` fails unless every assertion is proved.
+
+`newStringToken` creates a fresh, fixed but unknown string, possibly empty.
+`(++)` concatenates its source fragments, `stringLength` returns an `IntToken`,
+and `slice start end token` uses half-open bounds. Bounds are clipped to the
+string length, negative bounds are clipped to zero, and reversed ranges are
+empty. `sliceFrom start token` slices to the end.
+
+Use `ensure (sameString left right)` to prove that two strings are equal.
+This checks that the same source positions are read in the same order, using
+the integer solver for symbolic bounds. Different lengths give a counterexample;
+if origins differ but the lengths can match, the checker may return
+`Inconclusive`. String equality is an assertion only, not an `assume` premise.

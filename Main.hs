@@ -1,16 +1,21 @@
-import Prelude hiding ((==), (>), (<=))
+import Prelude hiding ((++), (==), (>=))
 import Primitives.IntToken
+import Primitives.StringToken
 
 main :: IO ()
 main = do
     runProof $ do
-        a <- newIntToken
-        b <- newIntToken
-        let c = a + b
-        ensure (c == a + b)
+        original <- newStringToken
+        bytes <- newStringToken
 
-        let limit = 5
-        let (matched, unmatched) = split (> limit) a
-        ensure (matched > limit)
-        ensure (unmatched <= limit)
+        let joined = original ++ bytes
+        ensure (sameString joined (original ++ bytes))
+
+        number <- newIntToken
+        let (oldOffset, _) = split (>= 0) number
+            newOffset = oldOffset + stringLength bytes
+            written = slice 0 oldOffset original ++ bytes ++ sliceFrom newOffset original
+        ensure (newOffset == oldOffset + stringLength bytes)
+        ensure (sameString written
+            (slice 0 oldOffset original ++ bytes ++ sliceFrom newOffset original))
     putStrLn "All three assertions proved."
