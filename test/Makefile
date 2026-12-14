@@ -1,15 +1,13 @@
-GHC ?= ghc
-GHCFLAGS ?=
+CABAL ?= cabal
 
 .PHONY: all run clean
 
-all: main
+all:
+	$(CABAL) build
 
-main: Main.hs IntToken.hs
-	$(GHC) $(GHCFLAGS) --make $< -o $@
-
-run: main
-	@./$<
+run:
+	$(CABAL) run int-token-proof
 
 clean:
+	$(CABAL) clean
 	$(RM) main *.hi *.o
