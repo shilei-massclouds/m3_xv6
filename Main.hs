@@ -22,6 +22,6 @@ main = do
 
         ensure (slice 0 2 prefix ++ slice 2 4 prefix == slice 0 4 prefix)
         ensure (slice 0 0 prefix == slice 0 0 suffix)
-        assume (prefix.len >= 2)
-        ensure (slice 0 1 prefix /= slice 1 2 prefix)
+        let (longPrefix, _) = split (\token -> token.len >= 2) prefix
+        ensure (slice 0 1 longPrefix /= slice 1 2 longPrefix)
     putStrLn "All six assertions proved."

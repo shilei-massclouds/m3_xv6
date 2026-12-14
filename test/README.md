@@ -32,10 +32,11 @@ integer, use `let limit = 5 :: IntToken`. Arithmetic builds expressions. The
 module's comparison operators return predicates, so hide their Prelude
 counterparts when importing them unqualified.
 
-`split` returns two views of the same value, carrying the predicate and its
-negation respectively. The guards follow those views through later operations
-without narrowing the original token. `assume` explicitly adds a predicate
-and its guard as premises for subsequent assertions.
+`split` works on both `IntToken` and `StringToken`. It returns two views of
+the same value, carrying the predicate and its negation respectively. For
+example, `split (\token -> token.len >= 2) original` returns a view for lengths
+of at least two and a view for shorter lengths. The guards follow those views
+through later operations without narrowing the original token.
 
 `ensure` records an assertion under its current premises and branch guards.
 `checkProof` returns one result per assertion in source order, distinguishing
@@ -57,4 +58,4 @@ not byte values or the way that sequence is split into fragments. All empty
 strings are equal. Known empty fragments are dropped, and known contiguous
 fragments from the same source are merged; the integer solver checks any
 remaining symbolic boundaries. These operators return predicates for `ensure`
-and `assume`. `sameString` is an alias for `==` on strings.
+and `split`. `sameString` is an alias for `==` on strings.

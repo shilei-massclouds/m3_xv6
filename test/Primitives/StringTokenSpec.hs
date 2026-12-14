@@ -92,8 +92,22 @@ testCases =
 
     , ("same-source-different-offsets", runProof $ do
         original <- newStringToken
-        assume (original.len >= 2)
-        ensure (slice 0 1 original /= slice 1 2 original))
+        let (longEnough, shorter) = split (\token -> token.len >= 2) original
+        ensure (longEnough.len >= 2)
+        ensure (shorter.len < 2)
+        ensure (longEnough == original)
+        ensure (shorter == original)
+        ensure (slice 0 1 longEnough /= slice 1 2 longEnough))
+
+    , ("string-split-keeps-constraints-local", do
+        results <- checkProof $ do
+            original <- newStringToken
+            let (longEnough, shorter) = split (\token -> token.len >= 2) original
+            ensure (original.len >= 2)
+            ensure ((longEnough ++ shorter).len >= 0)
+        case results of
+            [Refuted _, Unreachable] -> pure ()
+            _ -> fail ("expected an unguarded counterexample and an unreachable branch, got " Prelude.++ show results))
 
     , ("equality-as-a-premise", runProof $ do
         left <- newStringToken

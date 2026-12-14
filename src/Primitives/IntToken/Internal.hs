@@ -49,13 +49,18 @@ instance TokenEquality IntToken where
 (>)  = comparison (SBV..>)
 (>=) = comparison (SBV..>=)
 
-split :: (IntToken -> Predicate) -> IntToken -> (IntToken, IntToken)
-split matches token@(IntToken value tokenGuard) =
-    let Predicate condition conditionGuard = matches token
-        sharedGuard = tokenGuard SBV..&& conditionGuard
-    in ( IntToken value (sharedGuard SBV..&& condition)
-       , IntToken value (sharedGuard SBV..&& SBV.sNot condition)
-       )
+class TokenSplit token where
+    split :: (token -> Predicate) -> token -> (token, token)
+
+instance TokenSplit IntToken where
+    split matches token@(IntToken value tokenGuard) =
+        let (matched, unmatched) = splitGuards tokenGuard (matches token)
+        in (IntToken value matched, IntToken value unmatched)
+
+splitGuards :: SBV.SBool -> Predicate -> (SBV.SBool, SBV.SBool)
+splitGuards tokenGuard (Predicate condition conditionGuard) =
+    let sharedGuard = tokenGuard SBV..&& conditionGuard
+    in (sharedGuard SBV..&& condition, sharedGuard SBV..&& SBV.sNot condition)
 
 data ProofResult
     = Proved

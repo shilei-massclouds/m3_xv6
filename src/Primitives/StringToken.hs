@@ -11,6 +11,7 @@ module Primitives.StringToken
     , slice
     , sliceFrom
     , sameString
+    , TokenSplit(split)
     ) where
 
 import Prelude hiding ((++), (==))
@@ -19,7 +20,8 @@ import Control.Monad.Trans.State.Strict (gets, modify')
 import Data.List (mapAccumL)
 import qualified Data.SBV as SBV
 import GHC.Records (HasField(getField))
-import Primitives.IntToken.Internal (IntToken(..), Predicate(..), Proof(..), TokenEquality((==)))
+import Primitives.IntToken.Internal
+    (IntToken(..), Predicate(..), Proof(..), TokenEquality((==)), TokenSplit(split))
 import qualified Primitives.IntToken.Internal as Int
 
 data StringToken = StringToken [Piece] SBV.SBool
@@ -27,6 +29,11 @@ data StringToken = StringToken [Piece] SBV.SBool
 data Piece = Piece Integer IntToken IntToken
 
 type StringEquality = Predicate
+
+instance TokenSplit StringToken where
+    split matches token@(StringToken pieces tokenGuard) =
+        let (matched, unmatched) = Int.splitGuards tokenGuard (matches token)
+        in (StringToken pieces matched, StringToken pieces unmatched)
 
 newStringToken :: Proof StringToken
 newStringToken = do
