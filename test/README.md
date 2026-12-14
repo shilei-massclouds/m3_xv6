@@ -48,8 +48,13 @@ and `slice start end token` uses half-open bounds. Bounds are clipped to the
 string length, negative bounds are clipped to zero, and reversed ranges are
 empty. `sliceFrom start token` slices to the end.
 
-Use `ensure (sameString left right)` to prove that two strings are equal.
-This checks that the same source positions are read in the same order, using
-the integer solver for symbolic bounds. Different lengths give a counterexample;
-if origins differ but the lengths can match, the checker may return
-`Inconclusive`. String equality is an assertion only, not an `assume` premise.
+Enable `OverloadedRecordDot` to write `token.len` in place of
+`stringLength token`. Use `sliceFrom start token` for a `.spec` slice such
+as `token[start:]`; the bracket syntax belongs to `.spec`, not to Haskell.
+
+`==` and `/=` on `StringToken` compare the sequence of source IDs and offsets,
+not byte values or the way that sequence is split into fragments. All empty
+strings are equal. Known empty fragments are dropped, and known contiguous
+fragments from the same source are merged; the integer solver checks any
+remaining symbolic boundaries. These operators return predicates for `ensure`
+and `assume`. `sameString` is an alias for `==` on strings.

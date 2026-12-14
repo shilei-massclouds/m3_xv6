@@ -1,3 +1,7 @@
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+
 module Primitives.StringToken
     ( StringToken
     , StringEquality
@@ -9,19 +13,20 @@ module Primitives.StringToken
     , sameString
     ) where
 
-import Prelude hiding ((++))
+import Prelude hiding ((++), (==))
 import qualified Prelude
 import Control.Monad.Trans.State.Strict (gets, modify')
 import Data.List (mapAccumL)
 import qualified Data.SBV as SBV
-import Primitives.IntToken.Internal (Assertion(ensure), IntToken(..), Proof(..))
+import GHC.Records (HasField(getField))
+import Primitives.IntToken.Internal (IntToken(..), Predicate(..), Proof(..), TokenEquality((==)))
 import qualified Primitives.IntToken.Internal as Int
 
 data StringToken = StringToken [Piece] SBV.SBool
 
 data Piece = Piece Integer IntToken IntToken
 
-data StringEquality = StringEquality StringToken StringToken
+type StringEquality = Predicate
 
 newStringToken :: Proof StringToken
 newStringToken = do
@@ -37,12 +42,15 @@ infixr 5 ++
 
 (++) :: StringToken -> StringToken -> StringToken
 StringToken left leftGuard ++ StringToken right rightGuard =
-    StringToken (left Prelude.++ right) (leftGuard SBV..&& rightGuard)
+    StringToken (foldr prependPiece right left) (leftGuard SBV..&& rightGuard)
 
 stringLength :: StringToken -> IntToken
 stringLength (StringToken pieces guard) =
     let IntToken size boundsGuard = sum (map pieceLength pieces)
     in IntToken size (guard SBV..&& boundsGuard)
+
+instance HasField "len" StringToken IntToken where
+    getField = stringLength
 
 pieceLength :: Piece -> IntToken
 pieceLength (Piece _ lower upper) = upper - lower
@@ -52,7 +60,7 @@ slice (IntToken start startGuard) (IntToken end endGuard) (StringToken pieces gu
     let lower = IntToken start (SBV.literal True)
         upper = maxBoundToken lower (IntToken end (SBV.literal True))
         (_, clipped) = mapAccumL (slicePiece lower upper) 0 pieces
-    in StringToken clipped (guard SBV..&& startGuard SBV..&& endGuard)
+    in StringToken (foldr prependPiece [] clipped) (guard SBV..&& startGuard SBV..&& endGuard)
 
 sliceFrom :: IntToken -> StringToken -> StringToken
 sliceFrom start token = slice start (stringLength token) token
@@ -67,17 +75,28 @@ minBoundToken, maxBoundToken :: IntToken -> IntToken -> IntToken
 minBoundToken = Int.combine (\left right -> SBV.ite (left SBV..<= right) left right)
 maxBoundToken = Int.combine (\left right -> SBV.ite (left SBV..>= right) left right)
 
-sameString :: StringToken -> StringToken -> StringEquality
-sameString = StringEquality
+prependPiece :: Piece -> [Piece] -> [Piece]
+prependPiece piece@(Piece source lower upper) rest
+    | knownEqual lower upper = rest
+    | otherwise = case rest of
+        Piece nextSource nextLower nextUpper : remaining
+            | source Prelude.== nextSource && knownEqual upper nextLower ->
+                Piece source lower nextUpper : remaining
+        _ -> piece : rest
 
-instance Assertion StringEquality where
-    ensure (StringEquality left@(StringToken leftPieces leftGuard) right@(StringToken rightPieces rightGuard)) =
+knownEqual :: IntToken -> IntToken -> Bool
+knownEqual left right = SBV.unliteral (intValue left SBV..== intValue right) Prelude.== Just True
+
+sameString :: StringToken -> StringToken -> StringEquality
+sameString = (==)
+
+instance TokenEquality StringToken where
+    left@(StringToken leftPieces leftGuard) == right@(StringToken rightPieces rightGuard) =
         let sameLength = intValue (stringLength left) SBV..== intValue (stringLength right)
             sameOrigins = SBV.sAnd [agree leftPiece rightPiece
                                   | leftPiece <- positioned leftPieces
                                   , rightPiece <- positioned rightPieces]
-        in Int.recordAssertion (leftGuard SBV..&& rightGuard)
-            (Int.Approximate (sameLength SBV..&& sameOrigins) sameLength)
+        in Predicate (sameLength SBV..&& sameOrigins) (leftGuard SBV..&& rightGuard)
 
 data PositionedPiece = PositionedPiece Integer SBV.SInteger SBV.SInteger SBV.SInteger
 
@@ -93,7 +112,7 @@ agree (PositionedPiece leftSource leftStart leftEnd leftDelta)
       (PositionedPiece rightSource rightStart rightEnd rightDelta) =
     let noOverlap = (leftStart SBV..>= rightEnd) SBV..|| (rightStart SBV..>= leftEnd)
             SBV..|| (leftStart SBV..== leftEnd) SBV..|| (rightStart SBV..== rightEnd)
-        sameSource = SBV.literal (leftSource == rightSource) SBV..&& (leftDelta SBV..== rightDelta)
+        sameSource = SBV.literal (leftSource Prelude.== rightSource) SBV..&& (leftDelta SBV..== rightDelta)
     in noOverlap SBV..|| sameSource
 
 intValue :: IntToken -> SBV.SInteger

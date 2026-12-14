@@ -10,7 +10,8 @@ module Primitives.IntToken
     , Assertion(ensure)
     , checkProof
     , runProof
-    , (==), (/=), (<), (<=), (>), (>=)
+    , TokenEquality((==), (/=))
+    , (<), (<=), (>), (>=)
     ) where
 
 import Prelude hiding ((==), (/=), (<), (<=), (>), (>=))

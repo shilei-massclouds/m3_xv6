@@ -35,9 +35,15 @@ comparison operation (IntToken left leftGuard) (IntToken right rightGuard) =
 
 infix 4 ==, /=, <, <=, >, >=
 
-(==), (/=), (<), (<=), (>), (>=) :: IntToken -> IntToken -> Predicate
-(==) = comparison (SBV..==)
-(/=) = comparison (SBV../=)
+class TokenEquality token where
+    (==), (/=) :: token -> token -> Predicate
+    left /= right = case left == right of
+        Predicate condition guard -> Predicate (SBV.sNot condition) guard
+
+instance TokenEquality IntToken where
+    (==) = comparison (SBV..==)
+
+(<), (<=), (>), (>=) :: IntToken -> IntToken -> Predicate
 (<)  = comparison (SBV..<)
 (<=) = comparison (SBV..<=)
 (>)  = comparison (SBV..>)
@@ -69,11 +75,7 @@ data ProofState = ProofState
     , proofNextSource :: Integer
     }
 
-data Obligation = Obligation [(String, SBV.SInteger)] SBV.SBool SBV.SBool Conclusion
-
-data Conclusion
-    = Exact SBV.SBool
-    | Approximate SBV.SBool SBV.SBool
+data Obligation = Obligation [(String, SBV.SInteger)] SBV.SBool Predicate
 
 newIntToken :: Proof IntToken
 newIntToken = input "unnamed"
@@ -92,12 +94,9 @@ class Assertion condition where
     ensure :: condition -> Proof ()
 
 instance Assertion Predicate where
-    ensure (Predicate condition guard) = recordAssertion guard (Exact condition)
-
-recordAssertion :: SBV.SBool -> Conclusion -> Proof ()
-recordAssertion guard conclusion = Proof $ modify' $ \state ->
-    let obligation = Obligation (proofInputs state) (proofPremises state) guard conclusion
-    in state {proofObligations = obligation : proofObligations state}
+    ensure predicate = Proof $ modify' $ \state ->
+        let obligation = Obligation (proofInputs state) (proofPremises state) predicate
+        in state {proofObligations = obligation : proofObligations state}
 
 checkProof :: Proof () -> IO [ProofResult]
 checkProof (Proof program) = SBV.runSMTWith SBV.z3 $ do
@@ -105,7 +104,7 @@ checkProof (Proof program) = SBV.runSMTWith SBV.z3 $ do
     SMT.query $ traverse checkObligation (reverse (proofObligations state))
 
 checkObligation :: Obligation -> SMT.Query ProofResult
-checkObligation (Obligation inputs premises guard conclusion) = do
+checkObligation (Obligation inputs premises (Predicate conclusion guard)) = do
     premiseStatus <- SMT.checkSatAssuming [premises]
     case premiseStatus of
         SMT.Unsat -> pure InconsistentAssumptions
@@ -117,26 +116,14 @@ checkObligation (Obligation inputs premises guard conclusion) = do
                 _ -> pure Inconclusive
         _ -> pure Inconclusive
 
-checkConclusion :: [SBV.SBool] -> [(String, SBV.SInteger)] -> Conclusion -> SMT.Query ProofResult
-checkConclusion context inputs conclusion = case conclusion of
-    Exact condition -> do
-        result <- checkNegation condition
-        case result of
-            SMT.Unsat -> pure Proved
-            SMT.Sat -> counterexample
-            _ -> pure Inconclusive
-    Approximate sufficient necessary -> do
-        result <- checkNegation sufficient
-        case result of
-            SMT.Unsat -> pure Proved
-            _ -> do
-                refutation <- checkNegation necessary
-                case refutation of
-                    SMT.Sat -> counterexample
-                    _ -> pure Inconclusive
+checkConclusion :: [SBV.SBool] -> [(String, SBV.SInteger)] -> SBV.SBool -> SMT.Query ProofResult
+checkConclusion context inputs conclusion = do
+    result <- SMT.checkSatAssuming (SBV.sNot conclusion : context)
+    case result of
+        SMT.Unsat -> pure Proved
+        SMT.Sat -> Refuted <$> traverse readInput (reverse inputs)
+        _ -> pure Inconclusive
   where
-    checkNegation condition = SMT.checkSatAssuming (SBV.sNot condition : context)
-    counterexample = Refuted <$> traverse readInput (reverse inputs)
     readInput (label, value) = do
         concrete <- SMT.getValue value
         pure (label, concrete)

@@ -1,6 +1,8 @@
+{-# LANGUAGE OverloadedRecordDot #-}
+
 module Primitives.StringTokenSpec (testCases) where
 
-import Prelude hiding ((++), (==), (<), (<=), (>), (>=))
+import Prelude hiding ((++), (==), (/=), (<), (<=), (>), (>=))
 import qualified Prelude
 import Primitives.IntToken
 import Primitives.StringToken
@@ -10,8 +12,8 @@ testCases =
     [ ("symbolic-length", runProof $ do
         left <- newStringToken
         right <- newStringToken
-        ensure (stringLength left >= 0)
-        ensure (stringLength (left ++ right) == stringLength left + stringLength right))
+        ensure (left.len >= 0)
+        ensure ((left ++ right).len == left.len + right.len))
 
     , ("symbolic-prefix-and-suffix", runProof $ do
         left <- newStringToken
@@ -34,11 +36,18 @@ testCases =
     , ("rejoin-at-symbolic-index", runProof $ do
         original <- newStringToken
         boundary <- newIntToken
-        ensure (sameString (slice 0 boundary original ++ sliceFrom boundary original) original))
+        ensure (slice 0 boundary original ++ sliceFrom boundary original == original))
+
+    , ("adjacent-same-source", runProof $ do
+        original <- newStringToken
+        ensure (slice 0 2 original ++ slice 2 4 original == slice 0 4 original)
+        assume (original.len >= 4)
+        ensure (slice 0 2 original ++ slice 3 4 original /= slice 0 3 original))
 
     , ("empty-and-clipped-slices", runProof $ do
         left <- newStringToken
         right <- newStringToken
+        ensure (slice 0 0 left == slice 0 0 right)
         assume (stringLength left == 0)
         ensure (sameString left (slice 4 2 right))
         ensure (sameString (slice (-3) (stringLength right + 2) right) right)
@@ -64,12 +73,34 @@ testCases =
         ensure (sameString prefix prefix)
         ensure (stringLength prefix >= 0))
 
-    , ("unrelated-sources", expectResults [Inconclusive] $ do
+    , ("independent-sources-are-not-necessarily-equal-or-different", do
+        results <- checkProof $ do
+            left <- newStringToken
+            right <- newStringToken
+            ensure (left == right)
+            ensure (left /= right)
+        case results of
+            [Refuted _, Refuted _] -> pure ()
+            _ -> fail ("expected two counterexamples, got " Prelude.++ show results))
+
+    , ("unrelated-nonempty-sources", runProof $ do
         left <- newStringToken
         right <- newStringToken
         assume (stringLength left == 1)
         assume (stringLength right == 1)
-        ensure (sameString left right))
+        ensure (left /= right))
+
+    , ("same-source-different-offsets", runProof $ do
+        original <- newStringToken
+        assume (original.len >= 2)
+        ensure (slice 0 1 original /= slice 1 2 original))
+
+    , ("equality-as-a-premise", runProof $ do
+        left <- newStringToken
+        right <- newStringToken
+        assume (left == right)
+        ensure (left.len == 0)
+        ensure (right.len == 0))
 
     , ("different-lengths", do
         results <- checkProof $ do
