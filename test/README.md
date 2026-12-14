@@ -18,10 +18,12 @@ an individual test such as `split`.
 
 Run `cabal update` first if Cabal does not have a package index yet.
 
-Import `Primitives.IntToken` for the public API. Each `input` creates a fresh,
-fixed but unknown integer; its name is only a label for counterexamples.
-Arithmetic builds expressions. The module's comparison operators return
-predicates, so hide their Prelude counterparts when importing them unqualified.
+Import `Primitives.IntToken` for the public API. Inside a proof, use
+`value <- newIntToken` for a fresh, fixed but unknown integer, or
+`value <- input "value"` to give it a label for counterexamples. For a known
+integer, use `let limit = 5 :: IntToken`. Arithmetic builds expressions. The
+module's comparison operators return predicates, so hide their Prelude
+counterparts when importing them unqualified.
 
 `split` returns two views of the same value, carrying the predicate and its
 negation respectively. The guards follow those views through later operations

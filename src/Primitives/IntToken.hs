@@ -3,6 +3,7 @@ module Primitives.IntToken
     , Predicate
     , Proof
     , ProofResult(..)
+    , newIntToken
     , input
     , assume
     , split

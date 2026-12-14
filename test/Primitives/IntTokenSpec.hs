@@ -13,6 +13,13 @@ testCases =
         ensure (left - left == 0)
         ensure (left + right == right + left)
 
+    , proofCase "fresh-tokens" [Proved] $ do
+        left <- newIntToken
+        right <- newIntToken
+        assume (left == 1)
+        assume (right == 2)
+        ensure (left /= right)
+
     , proofCase "distinct-inputs" [Proved] $ do
         left <- input "count"
         right <- input "count"

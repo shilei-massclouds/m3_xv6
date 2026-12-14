@@ -70,6 +70,9 @@ data ProofState = ProofState
 
 data Obligation = Obligation [(String, SBV.SInteger)] SBV.SBool Predicate
 
+newIntToken :: Proof IntToken
+newIntToken = input "unnamed"
+
 input :: String -> Proof IntToken
 input label = Proof $ do
     value <- lift SBV.sInteger_
