@@ -4,13 +4,13 @@ import Primitives.IntToken
 main :: IO ()
 main = do
     runProof $ do
-        left <- newIntToken
-        right <- newIntToken
-        let limit = 5 :: IntToken
-            total = left + right
-        ensure (total == left + right)
+        a <- newIntToken
+        b <- newIntToken
+        let c = a + b
+        ensure (c == a + b)
 
-        let (above, rest) = split (> limit) left
-        ensure (above > limit)
-        ensure (rest <= limit)
+        let limit = 5
+        let (matched, unmatched) = split (> limit) a
+        ensure (matched > limit)
+        ensure (unmatched <= limit)
     putStrLn "All three assertions proved."
