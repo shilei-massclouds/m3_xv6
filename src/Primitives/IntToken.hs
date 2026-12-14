@@ -6,7 +6,7 @@ module Primitives.IntToken
     , newIntToken
     , input
     , assume
-    , TokenSplit(split)
+    , TokenRefinement(refineBy)
     , Assertion(ensure)
     , checkProof
     , runProof

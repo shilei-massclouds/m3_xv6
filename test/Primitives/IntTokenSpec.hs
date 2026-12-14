@@ -60,10 +60,10 @@ testCases =
         assume (initial > 0)
         ensure (initial == 0)
 
-    , proofCase "split" (replicate 5 Proved ++ [Refuted [("initial", 5)]]) $ do
+    , proofCase "refinement" (replicate 5 Proved ++ [Refuted [("initial", 5)]]) $ do
         initial <- input "initial"
         assume (initial >= 5)
-        let (above, rest) = split (> 5) initial
+        let (above, rest) = refineBy (> 5) initial
         ensure (above > 5)
         ensure (rest <= 5)
         ensure (above == initial)
@@ -71,16 +71,16 @@ testCases =
         ensure (above + 1 >= 7)
         ensure (initial > 5)
 
-    , proofCase "nested-split" [Unreachable, Proved] $ do
+    , proofCase "nested-refinement" [Unreachable, Proved] $ do
         initial <- input "initial"
-        let (above, _) = split (> 5) initial
-            (below, rest) = split (< 3) above
+        let (above, _) = refineBy (> 5) initial
+            (below, rest) = refineBy (< 3) above
         ensure (below == below)
         ensure (rest > 5)
 
     , proofCase "disjoint-branches" [Unreachable] $ do
         initial <- input "initial"
-        let (above, rest) = split (> 5) initial
+        let (above, rest) = refineBy (> 5) initial
         ensure (above + rest == initial + initial)
 
     , proofCase "assumption-order" [Refuted [("initial", 0)], Proved] $ do

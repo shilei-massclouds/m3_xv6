@@ -15,11 +15,11 @@ make list-tests             # List the available test objects
 
 The root Makefile delegates testing to `test/Makefile`. You can also invoke it
 directly with `make -C test test CASE=IntToken`. `CASE` selects an object, not
-an individual test such as `split`.
+an individual test such as `refinement`.
 
 `Primitives/IntTokenSpec.hs` contains focused regression tests.
 `Primitives/IntTokenScenarios.hs` contains complete proof scenarios, including
-the integer addition and split checks. Both run under the `IntToken` object.
+the integer addition and refinement checks. Both run under the `IntToken` object.
 `Primitives/StringTokenSpec.hs` tests symbolic lengths, slicing and string
 equality. The root `Main.hs` remains available for experiments.
 
@@ -32,9 +32,9 @@ integer, use `let limit = 5 :: IntToken`. Arithmetic builds expressions. The
 module's comparison operators return predicates, so hide their Prelude
 counterparts when importing them unqualified.
 
-`split` works on both `IntToken` and `StringToken`. It returns two views of
+`refineBy` works on both `IntToken` and `StringToken`. It returns two views of
 the same value, carrying the predicate and its negation respectively. For
-example, `split (\token -> token.len >= 2) original` returns a view for lengths
+example, `refineBy (\token -> token.len >= 2) original` returns a view for lengths
 of at least two and a view for shorter lengths. The guards follow those views
 through later operations without narrowing the original token.
 
@@ -58,4 +58,4 @@ not byte values or the way that sequence is split into fragments. All empty
 strings are equal. Known empty fragments are dropped, and known contiguous
 fragments from the same source are merged; the integer solver checks any
 remaining symbolic boundaries. These operators return predicates for `ensure`
-and `split`. `sameString` is an alias for `==` on strings.
+and `refineBy`. `sameString` is an alias for `==` on strings.

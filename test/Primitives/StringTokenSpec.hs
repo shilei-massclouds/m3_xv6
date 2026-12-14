@@ -57,7 +57,7 @@ testCases =
         original <- newStringToken
         bytes <- newStringToken
         offset <- newIntToken
-        let (oldOffset, _) = split (>= 0) offset
+        let (oldOffset, _) = refineBy (>= 0) offset
             newOffset = oldOffset + stringLength bytes
             written = slice 0 oldOffset original ++ bytes ++ sliceFrom newOffset original
         assume (offset <= stringLength original)
@@ -68,7 +68,7 @@ testCases =
         original <- newStringToken
         offset <- newIntToken
         assume (offset < 0)
-        let (nonnegative, _) = split (>= 0) offset
+        let (nonnegative, _) = refineBy (>= 0) offset
             prefix = slice 0 nonnegative original
         ensure (sameString prefix prefix)
         ensure (stringLength prefix >= 0))
@@ -92,17 +92,17 @@ testCases =
 
     , ("same-source-different-offsets", runProof $ do
         original <- newStringToken
-        let (longEnough, shorter) = split (\token -> token.len >= 2) original
+        let (longEnough, shorter) = refineBy (\token -> token.len >= 2) original
         ensure (longEnough.len >= 2)
         ensure (shorter.len < 2)
         ensure (longEnough == original)
         ensure (shorter == original)
         ensure (slice 0 1 longEnough /= slice 1 2 longEnough))
 
-    , ("string-split-keeps-constraints-local", do
+    , ("string-refinement-keeps-constraints-local", do
         results <- checkProof $ do
             original <- newStringToken
-            let (longEnough, shorter) = split (\token -> token.len >= 2) original
+            let (longEnough, shorter) = refineBy (\token -> token.len >= 2) original
             ensure (original.len >= 2)
             ensure ((longEnough ++ shorter).len >= 0)
         case results of
