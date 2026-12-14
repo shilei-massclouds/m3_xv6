@@ -2,4 +2,5 @@
 *.o
 *.hi
 main
+/dist-newstyle/
 /test/dist-newstyle/

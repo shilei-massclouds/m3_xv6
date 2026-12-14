@@ -1,72 +1,27 @@
-import Control.Monad (when)
-import Data.SBV (SBool, Symbolic, (.&&), (.<=), (.==), (.>), (.>=))
-import IntToken
+import qualified Primitives.IntTokenSpec as IntTokenSpec
+import System.Environment (getArgs)
+import System.Exit (die)
 
 main :: IO ()
 main = do
-    assertProved "identity, self-subtraction, and commutativity" $ do
-        left <- input "left"
-        right <- input "right"
-        pure ((left .== left) .&& (left - left .== 0)
-            .&& (left + right .== right + left))
+    arguments <- getArgs
+    case arguments of
+        [] -> mapM_ runObject testObjects
+        ["--list"] -> mapM_ (putStrLn . fst) testObjects
+        ["--object", name] -> case lookup name testObjects of
+            Just cases -> runObject (name, cases)
+            Nothing -> die ("Unknown test object: " ++ name ++ ". Run `make list-tests` for available objects.")
+        _ -> die "Expected --object <name> or --list."
 
-    assertProved "singleton inputs sum to 3" $ do
-        left <- input "left"
-        right <- input "right"
-        assume (left .== 1)
-        assume (right .== 2)
-        pure (left + right .== 3)
+testObjects :: [(String, [(String, IO ())])]
+testObjects = [("IntToken", IntTokenSpec.testCases)]
 
-    assertProved "initial bounds imply a sum of at least 5" $ do
-        left <- input "left"
-        right <- input "right"
-        assume (left .> 1)
-        assume (right .> 2)
-        pure (left + right .>= 5)
+runObject :: (String, [(String, IO ())]) -> IO ()
+runObject (name, cases) = do
+    putStrLn ("Testing: " ++ name)
+    mapM_ runCase cases
 
-    assertProved "half-open integer ranges imply a sum of exactly 5" $ do
-        left <- input "left"
-        right <- input "right"
-        assume ((left .> 1) .&& (left .<= 2))
-        assume ((right .> 2) .&& (right .<= 3))
-        pure (left + right .== 5)
-
-    assertProved "remaining plus consumed equals the initial count" $ do
-        initial <- input "initial"
-        used <- input "used"
-        pure (consume initial used + used .== initial)
-
-    assertProved "bounded consumption leaves a nonnegative count" $
-        remainingNonnegative True
-    counterexample <- proveProperty (remainingNonnegative False)
-    case counterexample of
-        Refuted model -> putStrLn ("Expected counterexample:\n" ++ show model)
-        _ -> fail ("expected a counterexample, got " ++ show counterexample)
-
-    contradictory <- proveProperty $ do
-        initial <- input "initial"
-        assume (initial .== 0)
-        assume (initial .> 0)
-        pure (initial .== 0)
-    case contradictory of
-        InconsistentAssumptions -> putStrLn "Rejected inconsistent assumptions"
-        _ -> fail ("expected inconsistent assumptions, got " ++ show contradictory)
-
-assertProved :: String -> Symbolic SBool -> IO ()
-assertProved label specification = do
-    result <- proveProperty specification
-    case result of
-        Proved -> putStrLn ("Proved: " ++ label)
-        _ -> fail (label ++ ": expected a proof, got " ++ show result)
-
-consume :: IntToken -> IntToken -> IntToken
-consume initial used = initial - used
-
-remainingNonnegative :: Bool -> Symbolic SBool
-remainingNonnegative enforceLimit = do
-    initial <- input "initial"
-    used <- input "used"
-    assume (initial .>= 0)
-    assume (used .>= 0)
-    when enforceLimit (assume (used .<= initial))
-    pure (consume initial used .>= 0)
+runCase :: (String, IO ()) -> IO ()
+runCase (name, action) = do
+    action
+    putStrLn ("Passed: " ++ name)

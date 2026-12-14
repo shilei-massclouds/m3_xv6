@@ -1,13 +1,11 @@
 CABAL ?= cabal
 
-.PHONY: all run clean
+export CASE
 
-all:
-	$(CABAL) build
+.PHONY: test list-tests
 
-run:
-	$(CABAL) run int-token-proof
+test:
+	cd .. && $(CABAL) test --test-show-details=direct $(if $(CASE),--test-option=--object --test-option="$$CASE")
 
-clean:
-	$(CABAL) clean
-	$(RM) main *.hi *.o
+list-tests:
+	cd .. && $(CABAL) test int-token-tests --test-show-details=direct --test-option=--list
