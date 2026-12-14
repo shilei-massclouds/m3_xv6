@@ -1,3 +1,4 @@
+import qualified Primitives.IntTokenScenarios as IntTokenScenarios
 import qualified Primitives.IntTokenSpec as IntTokenSpec
 import System.Environment (getArgs)
 import System.Exit (die)
@@ -14,7 +15,7 @@ main = do
         _ -> die "Expected --object <name> or --list."
 
 testObjects :: [(String, [(String, IO ())])]
-testObjects = [("IntToken", IntTokenSpec.testCases)]
+testObjects = [("IntToken", IntTokenSpec.testCases ++ IntTokenScenarios.testCases)]
 
 runObject :: (String, [(String, IO ())]) -> IO ()
 runObject (name, cases) = do

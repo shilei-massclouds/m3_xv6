@@ -16,6 +16,11 @@ The root Makefile delegates testing to `test/Makefile`. You can also invoke it
 directly with `make -C test test CASE=IntToken`. `CASE` selects an object, not
 an individual test such as `split`.
 
+`Primitives/IntTokenSpec.hs` contains focused regression tests.
+`Primitives/IntTokenScenarios.hs` contains complete proof scenarios, starting
+with the addition and split checks from the root `Main.hs`. Both run under
+the `IntToken` object; the root example remains available for experiments.
+
 Run `cabal update` first if Cabal does not have a package index yet.
 
 Import `Primitives.IntToken` for the public API. Inside a proof, use
