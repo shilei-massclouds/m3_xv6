@@ -4,55 +4,10 @@
 import Prelude hiding ((==), (>=), id)
 import qualified Prelude
 import Control.Monad (foldM)
+import File (File(..), newFile)
 import Primitives.ID (ID, newID)
 import Primitives.IntToken
-import Primitives.StringToken (StringToken, newStringToken)
-
-data File = File {
-    id :: ID,
-    content :: StringToken,
-    offset :: IntToken
-}
-
-newFile :: Proof File
-newFile = do
-    identity <- newID
-    initialContent <- newStringToken
-    initialOffset <- newIntTokenInRange 0 (initialContent.len + 1)
-    pure File {id = identity, content = initialContent, offset = initialOffset}
-
-type Args = ()
-type Shared = File
-
-newtype Local = Local {msg :: StringToken}
-
-data Cursor = At Int | Done deriving (Eq)
-
-data CursorUpdate = Advance | Jump Int | Finish
-
-type Step = (Args, Local, Shared) -> (Args, Local, Shared, CursorUpdate)
-
-data Proc = Proc {
-    id :: ID,
-    steps :: [Step],
-    cursor :: Cursor,
-    args :: Args,
-    props :: Local
-}
-
-newProc :: Proof Proc
-newProc = do
-    identity <- newID
-    initialMsg <- newStringToken
-    pure Proc {id = identity, steps = [writeMsg], cursor = At 0, args = (), props = Local initialMsg}
-
-writeMsg :: Step
-writeMsg (currentArgs, local, shared) =
-    let (nextShared, _) = write (shared, local.msg)
-    in (currentArgs, local, nextShared, Advance)
-
-write :: (Shared, StringToken) -> (Shared, IntToken)
-write (shared, _) = (shared, 0)
+import Proc (Cursor(..), CursorUpdate(..), Local(..), Proc(..), lookupStep, newProc)
 
 data Global = Global {
     id :: ID,
@@ -78,9 +33,6 @@ getProc Proc1 global = global.proc1
 setProc :: ProcSlot -> Proc -> Global -> Global
 setProc Proc0 proc global = global {proc0 = proc}
 setProc Proc1 proc global = global {proc1 = proc}
-
-lookupStep :: Int -> Proc -> Maybe Step
-lookupStep position proc = lookup position (zip [0..] proc.steps)
 
 runStep :: ProcSlot -> Global -> Either String (Global, Maybe CursorUpdate)
 runStep slot global =

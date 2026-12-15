@@ -14,6 +14,7 @@ library
 executable int-token-proof
     hs-source-dirs: build/main
     main-is: Main.hs
+    other-modules: File, Proc
     build-depends: base >= 4.16 && < 5, int-token-proof
     default-language: Haskell2010
     ghc-options: -Wall
