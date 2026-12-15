@@ -24,6 +24,7 @@ test-suite int-token-tests
     other-modules:
         Primitives.IntTokenScenarios
         Primitives.IntTokenSpec
+        Primitives.StringTokenScenarios
         Primitives.StringTokenSpec
     build-depends: base >= 4.16 && < 5, int-token-proof
     default-language: Haskell2010

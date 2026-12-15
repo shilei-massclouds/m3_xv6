@@ -21,7 +21,9 @@ an individual test such as `refinement`.
 `Primitives/IntTokenScenarios.hs` contains complete proof scenarios, including
 the integer addition and refinement checks. Both run under the `IntToken` object.
 `Primitives/StringTokenSpec.hs` tests symbolic lengths, slicing and string
-equality. The root `Main.hs` remains available for experiments.
+equality. `Primitives/StringTokenScenarios.hs` captures the six assertions from
+the root example in the `compose-and-refine` scenario. Both run under the
+`StringToken` object. The root `Main.hs` remains available for experiments.
 
 Run `cabal update` first if Cabal does not have a package index yet.
 
