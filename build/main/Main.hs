@@ -3,6 +3,7 @@
 
 import Prelude hiding ((==), (>=), id)
 import qualified Prelude
+import Control.Monad (foldM)
 import Primitives.ID (ID, newID)
 import Primitives.IntToken
 import Primitives.StringToken (StringToken, newStringToken)
@@ -111,13 +112,12 @@ updateCursor slot cursorUpdate global =
     current = getProc slot global
     move next = Right (setProc slot (current {cursor = next}) global)
 
-schedule :: Global -> Either String Global
-schedule global
-    | global.proc0.cursor Prelude.== Done && global.proc1.cursor Prelude.== Done = Right global
-    | otherwise = do
-        next <- runTurn Proc0 global
-        runTurn Proc1 next >>= schedule
+schedule :: [ProcSlot] -> Global -> Either String Global
+schedule slots global
+    | all finished slots = Right global
+    | otherwise = foldM (flip runTurn) global slots >>= schedule slots
   where
+    finished slot = (getProc slot global).cursor Prelude.== Done
     runTurn slot current = do
         (updated, cursorUpdate) <- runStep slot current
         case cursorUpdate of
@@ -133,13 +133,14 @@ main = do
         let old_offset = global0.file.offset
         let msg0 = global0.proc0.props.msg
         let msg1 = global0.proc1.props.msg
-        let global1 = either error Prelude.id (schedule global0)
+        let global1 = either error Prelude.id (schedule [Proc0, Proc1] global0)
+        let firstOnly = either error Prelude.id (schedule [Proc0] global0)
 
         ensure (old_content.len >= 0)
         ensure (old_content.len >= old_offset .&&. old_offset >= 0)
-        if global1.proc0.cursor Prelude.== Done && global1.proc1.cursor Prelude.== Done
-            then pure ()
-            else error "Schedule did not finish both processes."
+        case (firstOnly.proc0.cursor, firstOnly.proc1.cursor) of
+            (Done, At 0) -> pure ()
+            _ -> error "Scheduling Proc0 should finish it without advancing Proc1."
         ensure (global1.id == global0.id .&&. global1.file.id == global0.file.id)
         ensure (global1.proc0.id == global0.proc0.id .&&. global1.proc1.id == global0.proc1.id)
         ensure (global1.file.content == old_content .&&. global1.file.offset == old_offset)
