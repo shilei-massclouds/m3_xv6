@@ -6,7 +6,7 @@ dependencies; Z3 is a separate executable.
 From the repository root:
 
 ```sh
-make run                    # Build and run the example in the root Main.hs
+make run                    # Build and run the example in build/main/Main.hs
 make test                   # Run all regression tests
 make test CASE=ID           # Run every test for ID
 make test CASE=IntToken     # Run every test for IntToken
@@ -14,17 +14,21 @@ make test CASE=StringToken  # Run every test for StringToken
 make list-tests             # List the available test objects
 ```
 
-The root Makefile delegates testing to `test/Makefile`. You can also invoke it
-directly with `make -C test test CASE=IntToken`. `CASE` selects an object, not
-an individual test such as `refinement`.
+The root Makefile delegates testing to `library/test/Makefile`. You can also
+invoke it directly with `make -C library/test test CASE=IntToken`. `CASE` selects
+an object, not an individual test such as `refinement`.
+
+The Make targets put Cabal artifacts in `build/dist-newstyle/`. `make clean`
+removes those artifacts without touching the hand-written `build/main/Main.hs`,
+which will become translation output once the translator is available.
 
 `Primitives/IntTokenSpec.hs` contains focused regression tests.
 `Primitives/IntTokenScenarios.hs` contains complete proof scenarios, including
 the integer addition and refinement checks. Both run under the `IntToken` object.
 `Primitives/StringTokenSpec.hs` tests symbolic lengths, slicing and string
 equality. `Primitives/StringTokenScenarios.hs` captures the six assertions from
-the root example in the `compose-and-refine` scenario. Both run under the
-`StringToken` object. The root `Main.hs` remains available for experiments.
+the original example in the `compose-and-refine` scenario. Both run under the
+`StringToken` object.
 
 Run `cabal update` first if Cabal does not have a package index yet.
 

@@ -1,6 +1,6 @@
 *.swp
 *.o
 *.hi
-main
+/main
 /dist-newstyle/
-/test/dist-newstyle/
+/build/dist-newstyle/
