@@ -8,6 +8,7 @@ From the repository root:
 ```sh
 make run                    # Build and run the example in the root Main.hs
 make test                   # Run all regression tests
+make test CASE=ID           # Run every test for ID
 make test CASE=IntToken     # Run every test for IntToken
 make test CASE=StringToken  # Run every test for StringToken
 make list-tests             # List the available test objects
@@ -33,6 +34,16 @@ Import `Primitives.IntToken` for the public API. Inside a proof, use
 integer, use `let limit = 5 :: IntToken`. Arithmetic builds expressions. The
 module's comparison operators return predicates, so hide their Prelude
 counterparts when importing them unqualified.
+
+`Primitives.ID` exposes the opaque `ID` type and `newID :: Proof ID`.
+`newIntToken`, `input`, and `newStringToken` allocate IDs from the same source
+as `newID`, unique within one proof run. A composite constructor can use `newID`
+for its own identity, separate from the IDs of its members. Use `intTokenID` or
+`stringTokenID` to inspect a token's optional allocation ID: aliases and
+`refineBy` preserve it, while literals, arithmetic, lengths, concatenations,
+and slices do not allocate IDs of their own. Different IDs do not imply
+different values. String fragments retain their source IDs through slicing and
+concatenation. Use `ensure (leftID /= rightID)` to prove distinct identities.
 
 `refineBy` works on both `IntToken` and `StringToken`. It returns two views of
 the same value, carrying the predicate and its negation respectively. For

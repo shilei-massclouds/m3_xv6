@@ -6,6 +6,7 @@ module Primitives.StringToken
     ( StringToken
     , StringEquality
     , newStringToken
+    , stringTokenID
     , (++)
     , stringLength
     , slice
@@ -16,45 +17,47 @@ module Primitives.StringToken
 
 import Prelude hiding ((++), (==))
 import qualified Prelude
-import Control.Monad.Trans.State.Strict (gets, modify')
 import Data.List (mapAccumL)
 import qualified Data.SBV as SBV
 import GHC.Records (HasField(getField))
+import Primitives.ID (newID)
+import Primitives.ID.Internal (ID(..))
 import Primitives.IntToken.Internal
-    (IntToken(..), Predicate(..), Proof(..), TokenEquality((==)), TokenRefinement(refineBy))
+    (IntToken(..), Predicate(..), Proof, TokenEquality((==)), TokenRefinement(refineBy))
 import qualified Primitives.IntToken.Internal as Int
 
-data StringToken = StringToken [Piece] SBV.SBool
+data StringToken = StringToken [Piece] SBV.SBool (Maybe ID)
 
-data Piece = Piece Integer IntToken IntToken
+data Piece = Piece ID IntToken IntToken
 
 type StringEquality = Predicate
 
+stringTokenID :: StringToken -> Maybe ID
+stringTokenID (StringToken _ _ identity) = identity
+
 instance TokenRefinement StringToken where
-    refineBy matches token@(StringToken pieces tokenGuard) =
+    refineBy matches token@(StringToken pieces tokenGuard identity) =
         let (matched, unmatched) = Int.refinementGuards tokenGuard (matches token)
-        in (StringToken pieces matched, StringToken pieces unmatched)
+        in (StringToken pieces matched identity, StringToken pieces unmatched identity)
 
 newStringToken :: Proof StringToken
 newStringToken = do
-    source <- Proof $ do
-        next <- gets Int.proofNextSource
-        modify' $ \state -> state {Int.proofNextSource = next + 1}
-        pure next
-    size <- Int.input ("string" Prelude.++ show source Prelude.++ ".len")
+    source <- newID
+    let ID sourceNumber = source
+    size <- Int.symbolicInt Nothing ("string" Prelude.++ show sourceNumber Prelude.++ ".len")
     Int.assume (size Int.>= 0)
-    pure (StringToken [Piece source 0 size] (SBV.literal True))
+    pure (StringToken [Piece source 0 size] (SBV.literal True) (Just source))
 
 infixr 5 ++
 
 (++) :: StringToken -> StringToken -> StringToken
-StringToken left leftGuard ++ StringToken right rightGuard =
-    StringToken (foldr prependPiece right left) (leftGuard SBV..&& rightGuard)
+StringToken left leftGuard _ ++ StringToken right rightGuard _ =
+    StringToken (foldr prependPiece right left) (leftGuard SBV..&& rightGuard) Nothing
 
 stringLength :: StringToken -> IntToken
-stringLength (StringToken pieces guard) =
-    let IntToken size boundsGuard = sum (map pieceLength pieces)
-    in IntToken size (guard SBV..&& boundsGuard)
+stringLength (StringToken pieces guard _) =
+    let IntToken size boundsGuard _ = sum (map pieceLength pieces)
+    in IntToken size (guard SBV..&& boundsGuard) Nothing
 
 instance HasField "len" StringToken IntToken where
     getField = stringLength
@@ -63,11 +66,11 @@ pieceLength :: Piece -> IntToken
 pieceLength (Piece _ lower upper) = upper - lower
 
 slice :: IntToken -> IntToken -> StringToken -> StringToken
-slice (IntToken start startGuard) (IntToken end endGuard) (StringToken pieces guard) =
-    let lower = IntToken start (SBV.literal True)
-        upper = maxBoundToken lower (IntToken end (SBV.literal True))
+slice (IntToken start startGuard _) (IntToken end endGuard _) (StringToken pieces guard _) =
+    let lower = IntToken start (SBV.literal True) Nothing
+        upper = maxBoundToken lower (IntToken end (SBV.literal True) Nothing)
         (_, clipped) = mapAccumL (slicePiece lower upper) 0 pieces
-    in StringToken (foldr prependPiece [] clipped) (guard SBV..&& startGuard SBV..&& endGuard)
+    in StringToken (foldr prependPiece [] clipped) (guard SBV..&& startGuard SBV..&& endGuard) Nothing
 
 sliceFrom :: IntToken -> StringToken -> StringToken
 sliceFrom start token = slice start (stringLength token) token
@@ -98,14 +101,14 @@ sameString :: StringToken -> StringToken -> StringEquality
 sameString = (==)
 
 instance TokenEquality StringToken where
-    left@(StringToken leftPieces leftGuard) == right@(StringToken rightPieces rightGuard) =
+    left@(StringToken leftPieces leftGuard _) == right@(StringToken rightPieces rightGuard _) =
         let sameLength = intValue (stringLength left) SBV..== intValue (stringLength right)
             sameOrigins = SBV.sAnd [agree leftPiece rightPiece
                                   | leftPiece <- positioned leftPieces
                                   , rightPiece <- positioned rightPieces]
         in Predicate (sameLength SBV..&& sameOrigins) (leftGuard SBV..&& rightGuard)
 
-data PositionedPiece = PositionedPiece Integer SBV.SInteger SBV.SInteger SBV.SInteger
+data PositionedPiece = PositionedPiece ID SBV.SInteger SBV.SInteger SBV.SInteger
 
 positioned :: [Piece] -> [PositionedPiece]
 positioned = snd . mapAccumL place 0
@@ -123,4 +126,4 @@ agree (PositionedPiece leftSource leftStart leftEnd leftDelta)
     in noOverlap SBV..|| sameSource
 
 intValue :: IntToken -> SBV.SInteger
-intValue (IntToken value _) = value
+intValue (IntToken value _ _) = value

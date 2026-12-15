@@ -6,10 +6,15 @@ import Prelude hiding ((==), (/=), (<), (<=), (>), (>=))
 import qualified Prelude
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.State.Strict (StateT, modify', runStateT)
+import qualified Control.Monad.Trans.State.Strict as State
 import qualified Data.SBV as SBV
 import qualified Data.SBV.Control as SMT
+import Primitives.ID.Internal (ID(..))
 
-data IntToken = IntToken SBV.SInteger SBV.SBool
+data IntToken = IntToken SBV.SInteger SBV.SBool (Maybe ID)
+
+intTokenID :: IntToken -> Maybe ID
+intTokenID (IntToken _ _ identity) = identity
 
 data Predicate = Predicate SBV.SBool SBV.SBool
 
@@ -20,17 +25,17 @@ instance Num IntToken where
     negate = transform negate
     abs = transform abs
     signum = transform signum
-    fromInteger value = IntToken (SBV.literal value) (SBV.literal True)
+    fromInteger value = IntToken (SBV.literal value) (SBV.literal True) Nothing
 
 combine :: (SBV.SInteger -> SBV.SInteger -> SBV.SInteger) -> IntToken -> IntToken -> IntToken
-combine operation (IntToken left leftGuard) (IntToken right rightGuard) =
-    IntToken (operation left right) (leftGuard SBV..&& rightGuard)
+combine operation (IntToken left leftGuard _) (IntToken right rightGuard _) =
+    IntToken (operation left right) (leftGuard SBV..&& rightGuard) Nothing
 
 transform :: (SBV.SInteger -> SBV.SInteger) -> IntToken -> IntToken
-transform operation (IntToken value guard) = IntToken (operation value) guard
+transform operation (IntToken value guard _) = IntToken (operation value) guard Nothing
 
 comparison :: (SBV.SInteger -> SBV.SInteger -> SBV.SBool) -> IntToken -> IntToken -> Predicate
-comparison operation (IntToken left leftGuard) (IntToken right rightGuard) =
+comparison operation (IntToken left leftGuard _) (IntToken right rightGuard _) =
     Predicate (operation left right) (leftGuard SBV..&& rightGuard)
 
 infix 4 ==, /=, <, <=, >, >=
@@ -43,6 +48,9 @@ class TokenEquality token where
 instance TokenEquality IntToken where
     (==) = comparison (SBV..==)
 
+instance TokenEquality ID where
+    left == right = Predicate (SBV.literal (left Prelude.== right)) (SBV.literal True)
+
 (<), (<=), (>), (>=) :: IntToken -> IntToken -> Predicate
 (<)  = comparison (SBV..<)
 (<=) = comparison (SBV..<=)
@@ -53,9 +61,9 @@ class TokenRefinement token where
     refineBy :: (token -> Predicate) -> token -> (token, token)
 
 instance TokenRefinement IntToken where
-    refineBy matches token@(IntToken value tokenGuard) =
+    refineBy matches token@(IntToken value tokenGuard identity) =
         let (matched, unmatched) = refinementGuards tokenGuard (matches token)
-        in (IntToken value matched, IntToken value unmatched)
+        in (IntToken value matched identity, IntToken value unmatched identity)
 
 refinementGuards :: SBV.SBool -> Predicate -> (SBV.SBool, SBV.SBool)
 refinementGuards tokenGuard (Predicate condition conditionGuard) =
@@ -77,19 +85,29 @@ data ProofState = ProofState
     { proofInputs :: [(String, SBV.SInteger)]
     , proofPremises :: SBV.SBool
     , proofObligations :: [Obligation]
-    , proofNextSource :: Integer
+    , proofNextID :: !Integer
     }
 
 data Obligation = Obligation [(String, SBV.SInteger)] SBV.SBool Predicate
+
+newID :: Proof ID
+newID = Proof $ State.state $ \proofState ->
+    let next = proofNextID proofState
+    in (ID next, proofState {proofNextID = next + 1})
 
 newIntToken :: Proof IntToken
 newIntToken = input "unnamed"
 
 input :: String -> Proof IntToken
-input label = Proof $ do
+input label = do
+    identity <- newID
+    symbolicInt (Just identity) label
+
+symbolicInt :: Maybe ID -> String -> Proof IntToken
+symbolicInt identity label = Proof $ do
     value <- lift SBV.sInteger_
     modify' $ \state -> state {proofInputs = (label, value) : proofInputs state}
-    pure (IntToken value (SBV.literal True))
+    pure (IntToken value (SBV.literal True) identity)
 
 assume :: Predicate -> Proof ()
 assume (Predicate condition guard) = Proof $ modify' $ \state ->

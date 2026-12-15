@@ -1,3 +1,4 @@
+import qualified Primitives.IDSpec as IDSpec
 import qualified Primitives.IntTokenScenarios as IntTokenScenarios
 import qualified Primitives.IntTokenSpec as IntTokenSpec
 import qualified Primitives.StringTokenScenarios as StringTokenScenarios
@@ -18,7 +19,8 @@ main = do
 
 testObjects :: [(String, [(String, IO ())])]
 testObjects =
-    [ ("IntToken", IntTokenSpec.testCases ++ IntTokenScenarios.testCases)
+    [ ("ID", IDSpec.testCases)
+    , ("IntToken", IntTokenSpec.testCases ++ IntTokenScenarios.testCases)
     , ("StringToken", StringTokenSpec.testCases ++ StringTokenScenarios.testCases)
     ]
 

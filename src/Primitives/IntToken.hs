@@ -4,6 +4,7 @@ module Primitives.IntToken
     , Proof
     , ProofResult(..)
     , newIntToken
+    , intTokenID
     , input
     , assume
     , TokenRefinement(refineBy)
