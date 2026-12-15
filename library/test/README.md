@@ -19,9 +19,9 @@ The root Makefile delegates primitive tests to `library/test/Makefile`. You can
 also invoke it directly with `make -C library/test test CASE=IntToken`. `CASE`
 selects an object, not an individual test such as `refinement`.
 
-The Make targets put Cabal artifacts in `build/dist-newstyle/`. `make clean`
-removes those artifacts. Generated Haskell goes in `build/generated/` and
-`build/translator-test/` and is not tracked by Git.
+The Make targets put Cabal artifacts in `build/dist-newstyle/` by default.
+`make clean` removes the configured Cabal build directory and the generated
+Haskell under `build/generated/` and `build/translator-test/`.
 
 `Primitives/IntTokenSpec.hs` contains focused regression tests.
 `Primitives/IntTokenScenarios.hs` contains complete proof scenarios, including

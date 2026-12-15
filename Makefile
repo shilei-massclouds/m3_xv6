@@ -33,3 +33,4 @@ list-tests:
 
 clean:
 	$(CABAL) clean --builddir="$(CABAL_BUILDDIR)"
+	$(RM) -r -- build/generated build/translator-test
