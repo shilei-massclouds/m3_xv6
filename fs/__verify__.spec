@@ -7,17 +7,14 @@ globals:
 main():
     let old_content = global.file.content
     let old_offset = global.file.offset
-    let msg0 = newString()
-    let msg1 = newString()
+    let msg0 = global.proc0.msg
+    let msg1 = global.proc1.msg
 
-    self.proc0.set(msg=msg0)
-    self.proc1.set(msg=msg1)
+    START global.proc0, global.proc1
+    JOIN global.proc0, global.proc1
 
-    START self.proc0, self.proc1
-    JOIN self.proc0, self.proc1
-
-    let new_content = self.file.content
-    let new_offset = self.file.offset
+    let new_content = global.file.content
+    let new_offset = global.file.offset
 
     ensures(
         new_offset == msg0.len + msg1.len &&

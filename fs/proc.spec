@@ -1,6 +1,6 @@
 
 props:
-    msg: String = empString()
+    msg: String = newString()
 
 entry():
     global.file.write(self.msg)
