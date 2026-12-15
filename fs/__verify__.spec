@@ -1,14 +1,14 @@
 
-props:
-    file: File = File()
-    proc0: Proc = Proc()
-    proc1: Proc = Proc()
+globals:
+    file: File = newFile()
+    proc0: Proc = newProc()
+    proc1: Proc = newProc()
 
 main():
-    let old_content = self.file.content
-    let old_offset = self.file.offset
-    let msg0 = String()
-    let msg1 = String()
+    let old_content = global.file.content
+    let old_offset = global.file.offset
+    let msg0 = newString()
+    let msg1 = newString()
 
     self.proc0.set(msg=msg0)
     self.proc1.set(msg=msg1)

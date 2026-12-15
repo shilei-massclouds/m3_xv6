@@ -1,7 +1,7 @@
 
 props:
-    content: String = String()
-    offset: Int = Int()
+    content: String = newString()
+    offset: Int = newInt()
 
 write(bytes: String) -> Int:
     let content = self.content

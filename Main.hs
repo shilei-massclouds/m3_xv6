@@ -1,27 +1,42 @@
 {-# LANGUAGE OverloadedRecordDot #-}
 
-import Prelude hiding ((++), (==), (/=), (>=))
+import Prelude hiding ((/=), id)
+import Primitives.ID (ID, newID)
 import Primitives.IntToken
 import Primitives.StringToken
+
+data File = File {
+    id :: ID,
+    content :: StringToken,
+    offset :: IntToken
+}
+
+newFile :: Proof File
+newFile = do
+    identity <- newID
+    initialContent <- newStringToken
+    initialOffset <- newIntToken
+    pure File {id = identity, content = initialContent, offset = initialOffset}
+
+{-
+data Proc = Proc {
+    msg :: StringToken
+}
+-}
+
+         {-
+data Global = Global {
+    file :: File,
+    proc0 :: Proc,
+    proc1 :: Proc
+}
+
+        -}
 
 main :: IO ()
 main = do
     runProof $ do
-        prefix <- newStringToken
-        suffix <- newStringToken
-
-        let joined = prefix ++ suffix
-        ensure (joined == (prefix ++ suffix))
-
-        number <- newIntToken
-        let (oldOffset, _) = refineBy (>= 0) number
-        let newOffset = oldOffset + suffix.len
-        let written = slice 0 oldOffset prefix ++ suffix ++ sliceFrom newOffset prefix
-        ensure (newOffset == oldOffset + suffix.len)
-        ensure (written == (slice 0 oldOffset prefix ++ suffix ++ sliceFrom newOffset prefix))
-
-        ensure (slice 0 2 prefix ++ slice 2 4 prefix == slice 0 4 prefix)
-        ensure (slice 0 0 prefix == slice 0 0 suffix)
-        let (longPrefix, _) = refineBy (\token -> token.len >= 2) prefix
-        ensure (slice 0 1 longPrefix /= slice 1 2 longPrefix)
-    putStrLn "All six assertions proved."
+        first <- newFile
+        second <- newFile
+        ensure (first.id /= second.id)
+    putStrLn "Distinct File IDs proved."
