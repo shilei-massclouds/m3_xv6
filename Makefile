@@ -2,7 +2,7 @@ export CABAL ?= cabal
 export CABAL_BUILDDIR ?= build/dist-newstyle
 PYTHON ?= python3
 
-.PHONY: all build run translate test test-schedule list-tests clean
+.PHONY: all build run translate test test-schedule test-file list-tests clean
 
 all: build
 
@@ -16,20 +16,26 @@ translate:
 	$(PYTHON) translator/translate.py fs build/generated
 
 test:
-ifneq ($(CASE),Schedule)
+ifeq ($(filter Schedule File,$(CASE)),)
 	$(MAKE) -C library/test test
 endif
 ifeq ($(filter-out Schedule,$(CASE)),)
 	$(MAKE) test-schedule
+endif
+ifeq ($(filter-out File,$(CASE)),)
+	$(MAKE) test-file
 endif
 
 test-schedule:
 	$(PYTHON) translator/translate.py translator/test/schedule build/translator-test/schedule
 	$(CABAL) test --builddir="$(CABAL_BUILDDIR)" schedule-tests --test-show-details=direct
 
+test-file: translate
+	$(CABAL) test --builddir="$(CABAL_BUILDDIR)" file-tests --test-show-details=direct
+
 list-tests:
 	$(MAKE) -C library/test list-tests
-	@printf '%s\n' Schedule
+	@printf '%s\n' Schedule File
 
 clean:
 	$(CABAL) clean --builddir="$(CABAL_BUILDDIR)"

@@ -12,6 +12,7 @@ make test CASE=ID           # Run every test for ID
 make test CASE=IntToken     # Run every test for IntToken
 make test CASE=StringToken  # Run every test for StringToken
 make test CASE=Schedule     # Run the generated-code scheduling tests
+make test CASE=File         # Run boundary tests for the generated File.write
 make list-tests             # List the available test objects
 ```
 

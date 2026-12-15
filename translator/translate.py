@@ -129,9 +129,46 @@ def initialized_props(props):
     return "".join(initializers), [f"{name} = {value}" for name, value in bindings.items()]
 
 
+def method_body(section, bindings, props):
+    bindings = bindings.copy()
+    definitions = []
+    receiver_version = 0
+    for index, line in enumerate(section.body, 1):
+        if line.text.startswith("RETURN "):
+            if index != len(section.body):
+                raise line.error("RETURN must be the last statement of a method")
+            value = render(expression(line, line.text.removeprefix("RETURN ")), line, bindings)
+            result = f"({bindings['self']}, {value})"
+            if not definitions:
+                return f"    {result}"
+            return "    let " + "\n        ".join(definitions) + f"\n    in {result}"
+
+        statement = re.fullmatch(r"(let\s+|self\.)([a-z][A-Za-z0-9_]*)\s*=\s*(.+)", line.text)
+        if not statement:
+            raise line.error("expected let, self.<property> assignment, or RETURN in method")
+        target, name, rhs = statement.groups()
+        if target == "self.":
+            if name not in props:
+                raise line.error(f"unknown or read-only property: {name}")
+            value = render(expression(line, rhs), line, bindings)
+            receiver_version += 1
+            receiver = f"receiver{receiver_version}"
+            definitions.append(f"{receiver} = {bindings['self']} {{{name} = {value}}}")
+            bindings["self"] = receiver
+        else:
+            if name == "self":
+                raise line.error("self is reserved")
+            value = render(expression(line, rhs), line, bindings)
+            local = f"value{index}_{name}"
+            definitions.append(f"{local} = {value}")
+            bindings[name] = local
+    raise section.header.error("method requires a final RETURN expression")
+
+
 def object_source(spec):
     methods = []
     names = []
+    props = {prop.name for prop in spec.props}
     for section in spec.methods:
         header = section.header
         match = re.fullmatch(rf"([a-z][A-Za-z0-9_]*)\((.*)\)\s*->\s*({IDENTIFIER}):", header.text)
@@ -149,17 +186,14 @@ def object_source(spec):
             name, type_name = match.groups()
             bindings[name] = f"arg_{name}"
             types.append(haskell_type(type_name, header))
-        if len(section.body) != 1 or not section.body[0].text.startswith("RETURN "):
-            raise header.error("only a single RETURN expression is supported in methods")
-        line = section.body[0]
-        value = render(expression(line, line.text.removeprefix("RETURN ")), line, bindings)
         result = haskell_type(result_type, header)
         signature = f"{', '.join(types)}" if len(types) == 1 else f"({', '.join(types)})"
         arguments = ", ".join(bindings.values())
         if params:
             arguments = f"({arguments})"
+        body = method_body(section, bindings, props)
         methods.append(f"{method_name} :: {signature} -> ({spec.name}, {result})\n"
-                       f"{method_name} {arguments} = (receiver, {value})\n")
+                       f"{method_name} {arguments} =\n{body}\n")
     exports = ", ".join([f"{spec.name}(..)", f"new{spec.name}", *names])
     members = ["id :: ID"] + [f"{prop.name} :: {haskell_type(prop.type_name, prop.line)}" for prop in spec.props]
     initializers, assignments = initialized_props(spec.props)
