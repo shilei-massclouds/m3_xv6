@@ -1,42 +1,70 @@
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 
-module Verification.Paths (Paths, Choice, branch, forPaths, forSelectedPath, onPath) where
+module Verification.Paths
+    ( Paths, Choice, branch, chooseStep, forPaths, forSelectedPath, onPath, checkTraces
+    ) where
 
 import Control.Monad.Trans.Cont (ContT(..))
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.State.Strict (StateT(..))
+import Data.List (groupBy)
 import qualified Data.SBV as SBV
-import Primitives.IntToken.Internal (Predicate(..), Proof, ensure, underPath)
+import Primitives.IntToken.Internal
+    (Predicate(..), Proof, ProofResult, checkLabeledProof, ensure, underPath, withProofLabel)
 
 type Choice = (Int, Int)
 
-newtype Paths result = Paths (StateT (Maybe [Choice]) (ContT () Proof) result)
+data Trace = Trace (Maybe [String]) [String]
+
+newtype Paths result = Paths (StateT Trace (ContT () Proof) result)
     deriving (Functor, Applicative, Monad)
 
 forPaths :: Paths result -> (result -> Proof ()) -> Proof ()
-forPaths = runPaths Nothing
+forPaths paths continue = runPaths Nothing paths (const continue)
 
 forSelectedPath :: [Choice] -> Paths result -> (result -> Proof ()) -> Proof ()
-forSelectedPath choices = runPaths (Just choices)
+forSelectedPath choices paths continue = runPaths (Just (map branchName choices)) paths (const continue)
 
-runPaths :: Maybe [Choice] -> Paths result -> (result -> Proof ()) -> Proof ()
-runPaths selected (Paths paths) continue = runContT (runStateT paths selected) $ \(result, remaining) ->
+runPaths :: Maybe [String] -> Paths result -> ([String] -> result -> Proof ()) -> Proof ()
+runPaths selected (Paths paths) continue = runContT (runStateT paths (Trace selected [])) $ \(result, Trace remaining trace) ->
     case remaining of
-        Just (_ : _) -> error "Selected path has unused choices"
-        _ -> continue result
+        Just (_ : _) -> error ("Replay has unused decisions: " ++ show remaining)
+        _ -> continue (reverse trace) result
 
 onPath :: Proof result -> Paths result
 onPath = Paths . lift . lift
 
 branch :: Int -> Predicate -> Paths result -> Paths result -> Paths result
-branch point (Predicate condition guard) (Paths yes) (Paths no) = Paths $ StateT $ \selected -> ContT $ \continue -> do
-    ensure (Predicate guard (SBV.literal True))
-    let follow arm pathCondition remaining = underPath pathCondition (runContT (runStateT arm remaining) continue)
+branch point (Predicate condition guard) yes no = do
+    onPath (ensure (Predicate guard (SBV.literal True)))
+    decide [(branchName (point, 1), condition, yes), (branchName (point, 2), SBV.sNot condition, no)]
+
+branchName :: Choice -> String
+branchName (point, arm) = "P" ++ show point ++ "B" ++ show arm
+
+chooseStep :: [(String, Paths result)] -> Paths result
+chooseStep options = decide [(name, SBV.literal True, path) | (name, path) <- options]
+
+decide :: [(String, SBV.SBool, Paths result)] -> Paths result
+decide options = Paths $ StateT $ \(Trace selected trace) -> ContT $ \continue -> do
+    let follow remaining (name, condition, Paths arm) =
+            underPath condition (runContT (runStateT arm (Trace remaining (name : trace))) continue)
     case selected of
-        Nothing -> do
-            follow yes condition Nothing
-            follow no (SBV.sNot condition) Nothing
-        Just ((selectedPoint, arm) : rest)
-            | selectedPoint == point && arm == 1 -> follow yes condition (Just rest)
-            | selectedPoint == point && arm == 2 -> follow no (SBV.sNot condition) (Just rest)
-        _ -> error ("Invalid path selection at point " ++ show point)
+        Nothing -> mapM_ (follow Nothing) options
+        Just (selectedName : rest) -> case filter (\(name, _, _) -> name == selectedName) options of
+            [option] -> follow (Just rest) option
+            _ -> error ("Invalid replay decision: " ++ selectedName ++ "; expected " ++ show names)
+        Just [] -> error ("Replay is missing a decision; expected " ++ show names)
+  where
+    names = [name | (name, _, _) <- options]
+
+checkTraces :: Maybe [String] -> Paths [Predicate] -> IO ([ProofResult], [(String, [ProofResult])])
+checkTraces selected paths = do
+    results <- checkLabeledProof $ runPaths selected paths $ \trace assertions ->
+        withProofLabel (unwords trace) $ case assertions of
+            [] -> ensure (Predicate (SBV.literal True) (SBV.literal True))
+            _ -> mapM_ ensure assertions
+    let setup = [result | (Nothing, result) <- results]
+        tagged = [(trace, result) | (Just trace, result) <- results]
+        groups = groupBy (\left right -> fst left == fst right) tagged
+    pure (setup, [(trace, result : map snd rest) | (trace, result) : rest <- groups])

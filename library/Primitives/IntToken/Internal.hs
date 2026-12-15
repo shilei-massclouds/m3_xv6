@@ -98,10 +98,11 @@ data ProofState = ProofState
     , proofPremises :: SBV.SBool
     , proofPath :: SBV.SBool
     , proofObligations :: [Obligation]
+    , proofLabel :: Maybe String
     , proofNextID :: !Integer
     }
 
-data Obligation = Obligation [(String, SBV.SInteger)] SBV.SBool SBV.SBool Predicate
+data Obligation = Obligation [(String, SBV.SInteger)] SBV.SBool SBV.SBool Predicate (Maybe String)
 
 newID :: Proof ID
 newID = Proof $ State.state $ \proofState ->
@@ -145,21 +146,33 @@ underPath condition action = do
         , proofPath = proofPath parent
         }
 
+withProofLabel :: String -> Proof () -> Proof ()
+withProofLabel label action = do
+    parentLabel <- Proof (State.gets proofLabel)
+    Proof $ modify' $ \state -> state {proofLabel = Just label}
+    action
+    Proof $ modify' $ \state -> state {proofLabel = parentLabel}
+
 class Assertion condition where
     ensure :: condition -> Proof ()
 
 instance Assertion Predicate where
     ensure predicate = Proof $ modify' $ \state ->
-        let obligation = Obligation (proofInputs state) (proofPremises state) (proofPath state) predicate
+        let obligation = Obligation (proofInputs state) (proofPremises state) (proofPath state) predicate (proofLabel state)
         in state {proofObligations = obligation : proofObligations state}
 
 checkProof :: Proof () -> IO [ProofResult]
-checkProof (Proof program) = SBV.runSMTWith SBV.z3 $ do
-    ((), state) <- runStateT program (ProofState [] (SBV.literal True) (SBV.literal True) [] 0)
-    SMT.query $ catMaybes <$> traverse checkObligation (reverse (proofObligations state))
+checkProof program = map snd <$> checkLabeledProof program
+
+checkLabeledProof :: Proof () -> IO [(Maybe String, ProofResult)]
+checkLabeledProof (Proof program) = SBV.runSMTWith SBV.z3 $ do
+    ((), state) <- runStateT program (ProofState [] (SBV.literal True) (SBV.literal True) [] Nothing 0)
+    SMT.query $ catMaybes <$> traverse checkLabeled (reverse (proofObligations state))
+  where
+    checkLabeled obligation@(Obligation _ _ _ _ label) = fmap ((,) label) <$> checkObligation obligation
 
 checkObligation :: Obligation -> SMT.Query (Maybe ProofResult)
-checkObligation (Obligation inputs premises path (Predicate conclusion guard)) = do
+checkObligation (Obligation inputs premises path (Predicate conclusion guard) _) = do
     premiseStatus <- SMT.checkSatAssuming [premises]
     case premiseStatus of
         SMT.Unsat -> pure (Just InconsistentAssumptions)

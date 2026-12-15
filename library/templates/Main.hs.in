@@ -5,13 +5,16 @@ module Main where
 
 import Prelude hiding ((==), (/=), (<), (<=), (>), (>=), id)
 import qualified Prelude
-import Control.Monad (foldM)
+import Control.Monad (unless)
 import ${shared_type} (${shared_type}(..), new${shared_type})
 import Primitives.ID (ID, newID)
 import Primitives.IntToken
 import qualified Primitives.StringToken as Strings
 import ${process_type} (Cursor(..), CursorUpdate(..), Local(..), ${process_type}(..), lookupStep, new${process_type})
-import Verification.Paths (Choice, Paths, forPaths, forSelectedPath, onPath)
+import System.Environment (getArgs)
+import System.Exit (die, exitFailure)
+import Verification.Paths (Paths, checkTraces, chooseStep, onPath)
+import Verification.Steps (Progress(..), Steps, nextStep)
 
 ${global_record}
 
@@ -29,17 +32,17 @@ ${get_slots}
 setProc :: ProcSlot -> ${process_type} -> Global -> Global
 ${set_slots}
 
-runStep :: ProcSlot -> Global -> Paths (Global, Maybe CursorUpdate)
+type Thread = Steps ${shared_type} ((), Local, CursorUpdate)
+
+data Pending = Pending ProcSlot String (${shared_type} -> (${shared_type}, Thread))
+
+runStep :: ProcSlot -> Global -> Maybe Thread
 runStep slot global =
     case current.cursor of
-        Done -> pure (global, Nothing)
+        Done -> Nothing
         At position -> case lookupStep position current of
             Nothing -> error (show slot ++ ": no step at cursor " ++ show position)
-            Just step -> do
-                (nextArgs, nextProps, nextShared, cursorUpdate) <-
-                    step (current.args, current.props, global.${shared_field})
-                let updated = current {args = nextArgs, props = nextProps}
-                pure (setProc slot updated (global {${shared_field} = nextShared}), Just cursorUpdate)
+            Just step -> Just (step (current.args, current.props))
   where
     current = getProc slot global
 
@@ -59,28 +62,68 @@ updateCursor slot cursorUpdate global =
     current = getProc slot global
     move next = Right (setProc slot (current {cursor = next}) global)
 
-schedule :: [ProcSlot] -> Global -> Paths Global
-schedule slots global
-    | all finished slots = pure global
-    | otherwise = foldM (flip runTurn) global slots >>= schedule slots
-  where
-    finished slot = (getProc slot global).cursor Prelude.== Done
-    runTurn slot current = do
-        (updated, cursorUpdate) <- runStep slot current
-        case cursorUpdate of
-            Nothing -> pure updated
-            Just instruction -> either error pure (updateCursor slot instruction updated)
+prepare :: ProcSlot -> Global -> Paths (Global, [Pending])
+prepare slot global = maybe (pure (global, [])) (suspend slot global) (runStep slot global)
 
-verification :: Paths ()
+suspend :: ProcSlot -> Global -> Thread -> Paths (Global, [Pending])
+suspend slot global thread = do
+    progress <- nextStep thread
+    case progress of
+        SharedAccess label access -> pure (global, [Pending slot label access])
+        Returned (nextArgs, nextProps, instruction) -> do
+            let current = getProc slot global
+                updated = setProc slot (current {args = nextArgs, props = nextProps}) global
+            prepare slot (either error Prelude.id (updateCursor slot instruction updated))
+
+schedule :: [ProcSlot] -> Global -> Paths Global
+schedule slots initial = do
+    (global, pending) <- prepareAll slots initial
+    explore global pending
+  where
+    prepareAll [] global = pure (global, [])
+    prepareAll (slot : rest) global = do
+        (updated, this) <- prepare slot global
+        (ready, others) <- prepareAll rest updated
+        pure (ready, this ++ others)
+
+    explore global [] = pure global
+    explore global pending = chooseStep (turns [] pending)
+      where
+        turns _ [] = []
+        turns earlier (this@(Pending slot label access) : later) =
+            (show slot ++ ":" ++ label, do
+                let (updated, rest) = access global.${shared_field}
+                (ready, next) <- suspend slot (global {${shared_field} = updated}) rest
+                explore ready (earlier ++ next ++ later)) : turns (earlier ++ [this]) later
+
+verification :: Paths [Predicate]
 verification = do
 ${body}
 
-verifyPath :: [Choice] -> IO ()
-verifyPath choices = do
-    runProof (forSelectedPath choices verification pure)
-    putStrLn ("Selected spec path checked: " ++ show choices)
+verify :: Maybe [String] -> IO Bool
+verify replay = do
+    (setup, paths) <- checkTraces replay verification
+    let passed = length [() | (_, results) <- paths, all (Prelude.== Proved) results]
+        failed = [(trace, model) | (trace, results) <- paths,
+                                  model : _ <- [[counterexample | Refuted counterexample <- results]]]
+        inconclusive = length paths - passed - length failed
+        setupFailures = filter (Prelude./= Proved) setup
+    putStrLn ("Paths: " ++ show (length paths) ++ " checked, " ++ show passed ++ " proved, "
+        ++ show (length failed) ++ " refuted, " ++ show inconclusive ++ " inconclusive.")
+    case failed of
+        (trace, model) : _ -> do
+            putStrLn ("Counterexample: " ++ show model)
+            putStrLn ("Replay: make run REPLAY='" ++ trace ++ "'")
+        [] -> pure ()
+    unless (null setupFailures) (putStrLn ("Setup or IF guard checks failed: " ++ show setupFailures))
+    pure (not (null paths) && null setupFailures && passed Prelude.== length paths)
 
 main :: IO ()
 main = do
-    runProof (forPaths verification pure)
-    putStrLn "Spec assertions proved."
+    arguments <- getArgs
+    replay <- case arguments of
+        [] -> pure Nothing
+        ["--replay", trace] -> pure (Just (words trace))
+        _ -> die "usage: int-token-proof [--replay 'DECISION ...']"
+    proved <- verify replay
+    unless proved exitFailure

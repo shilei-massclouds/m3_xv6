@@ -6,12 +6,15 @@ import Prelude hiding ((==), (>=))
 import qualified Mailbox
 import qualified Main as Generated
 import Primitives.IntToken (IntToken, ProofResult(..), checkProof, ensure, newIntToken, refineBy, runProof, (==), (>=))
-import Verification.Paths (branch, forPaths, forSelectedPath)
+import Verification.Paths (branch, checkTraces, forPaths, forSelectedPath)
 import qualified Worker
 
 main :: IO ()
 main = do
-    Generated.main
+    (_, paths) <- checkTraces Nothing Generated.verification
+    case ([() | (_, [Proved]) <- paths], [() | (_, [Refuted _]) <- paths]) of
+        (_ : _, _ : _) -> pure ()
+        _ -> fail "The unlocked Mailbox should have both proved and refuted paths."
     runProof $ do
         initial <- Generated.newGlobal
         forPaths (Generated.schedule [Generated.Worker0] initial) $ \onlyFirst ->

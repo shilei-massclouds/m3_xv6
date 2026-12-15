@@ -12,27 +12,34 @@ invoking Cabal directly to build the executable.
 `fs/file.spec` models a write at the current offset. It preserves the prefix
 and any untouched suffix, extends the file if needed, and advances the offset
 by the number of bytes written. `make run` proves the postcondition in
-`fs/__verify__.spec` for the fixed schedule.
+`fs/__verify__.spec` separately on each feasible path. The current unlocked
+example has 73 paths: 7 prove the postcondition and 66 refute it. Any refuted
+or inconclusive path makes the command exit unsuccessfully after reporting the
+totals.
 
 Methods can use `IF predicate:`, optional `ELSE:`, and early `RETURN`.
-Read shared fields into locals before using them in an `IF` condition.
-`make run` compiles once and checks every feasible branch sequence independently;
-it does not explore alternative thread schedules.
+Each read or write of the shared receiver is a scheduling point; a statement
+cannot perform more than one shared access. For example, write
+`let offset = self.offset` before using `offset` in a calculation or `IF`.
+The local holds a value snapshot, not a reference to a shared field. Pure local
+statements, `IF` decisions, and method returns do not add scheduling points.
+`IF` still explores its true and false arms under separate symbolic constraints.
 
-`make translate` also emits per-path entry modules in `build/generated/paths/`.
-`Path_P1B1_P1B2.hs` selects branch 1 on the first visit to decision point 1
-and branch 2 on the second visit. Point numbers identify `IF` statements;
-branch 1 means true and branch 2 means false. These modules share the generated
-`Main` and are not separately compiled by `make run`. An entry can be loaded
-with `:add build/generated/paths/Path_P1B1_P1B2.hs` in `cabal repl
-exe:int-token-proof`, then run with `Path_P1B1_P1B2.main`.
+`make run` compiles one verifier, then enumerates schedules in that executable.
+It prints a solver model and a `make run REPLAY='…'` command for the first
+counterexample, which checks just that path. Trace tokens such as `P1B2` select
+the false arm of decision point 1 (branch 1 is true); tokens such as
+`Proc0:file.spec:9:read-content` select the next shared access. The translator
+does not emit separate per-path modules; `make clean` removes old generated
+modules from previous versions.
 
-`make test CASE=Schedule` translates and proves the passing fixture under
-`translator/test/schedule/`. It also checks process selection, completion,
-and preservation of object identities and private properties on generated code.
+`make test CASE=Schedule` checks nested branches, mixed verification results,
+process selection, completion, and preservation of object identities and
+private properties using the fixture under `translator/test/schedule/`.
 `make test CASE=File` checks empty writes, overwrites, and extension past EOF
-against the generated `File.hs`. `make test` includes both suites alongside the
-primitive tests.
+against the generated `File.hs`. It also checks the 73 paths, both serial
+orders, and replay of a lost update. `make test` includes both suites alongside
+the primitive tests.
 
 The translator accepts initializer expressions over earlier properties and
 process entries with straight-line calls to the shared object's methods.
@@ -42,5 +49,8 @@ method path must end in `RETURN`.
 
 `globals` supports one shared object and one process type, with any number of
 instances of that process type. `START` must immediately precede a `JOIN` with
-the same targets; the pair runs the model's fixed round-robin schedule. Other
-statement forms are not yet supported.
+the same targets; the pair explores every order of the shared accesses that
+preserves each process's program order. Process properties are private to their
+thread inside that region and are available to the main verifier outside it.
+The current subset does not support object-valued fields or parameters,
+locally constructed composite objects, or locks.

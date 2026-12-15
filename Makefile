@@ -1,5 +1,6 @@
 export CABAL ?= cabal
 export CABAL_BUILDDIR ?= build/dist-newstyle
+export REPLAY
 PYTHON ?= python3
 
 .PHONY: all build run translate test test-schedule test-file list-tests clean
@@ -10,7 +11,7 @@ build: translate
 	$(CABAL) build --builddir="$(CABAL_BUILDDIR)" exe:int-token-proof
 
 run: translate
-	$(CABAL) run --builddir="$(CABAL_BUILDDIR)" int-token-proof
+	$(CABAL) run --builddir="$(CABAL_BUILDDIR)" int-token-proof $(if $(strip $(REPLAY)),-- --replay "$$REPLAY")
 
 translate:
 	$(PYTHON) translator/translate.py fs build/generated

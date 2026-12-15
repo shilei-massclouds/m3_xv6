@@ -1,12 +1,14 @@
 {-# LANGUAGE OverloadedRecordDot #-}
 
-module Main (main) where
+module FileSpec (main) where
 
 import Prelude hiding ((==), (>=))
 import qualified File
-import Primitives.IntToken (IntToken, Predicate, Proof, ensure, runProof, (.&&.), (==), (>=))
+import qualified Main as Generated
+import qualified Prelude
+import Primitives.IntToken (IntToken, Predicate, Proof, ProofResult(..), ensure, runProof, (.&&.), (==), (>=))
 import qualified Primitives.StringToken as Strings
-import Verification.Paths (Paths, branch, forPaths)
+import Verification.Paths (Paths, branch, checkTraces, forPaths)
 
 main :: IO ()
 main = do
@@ -16,6 +18,8 @@ main = do
     putStrLn "Passed: overwrite within the file"
     runProof extendPastEOF
     putStrLn "Passed: write past the end of the file"
+    interleavings
+    putStrLn "Passed: shared write interleavings and replay"
 
 emptyWrite :: Proof ()
 emptyWrite = do
@@ -62,3 +66,25 @@ extendPastEOF = do
 checkWhen :: Predicate -> Paths result -> (result -> Proof ()) -> Proof ()
 checkWhen condition paths verify =
     forPaths (branch 0 condition (Just <$> paths) (pure Nothing)) (maybe (pure ()) verify)
+
+interleavings :: IO ()
+interleavings = do
+    (setup, paths) <- checkTraces Nothing Generated.verification
+    let proved = [() | (_, [Proved]) <- paths]
+        refuted = [() | (_, [Refuted _]) <- paths]
+        accesses slot = map ((slot ++ ":file.spec:") ++) ["9:read-content", "10:read-offset", "12:write-content", "13:write-offset"]
+        first = accesses "Proc0"
+        second = accesses "Proc1"
+        bothNonempty = ["P1B2", "P1B2"]
+        lostUpdate = bothNonempty ++ take 2 first ++ take 2 second ++ drop 2 first ++ drop 2 second
+    case (length paths, length proved, length refuted) of
+        (73, 7, 66) | all (Prelude.== Proved) setup -> pure ()
+        counts -> fail ("Unexpected File interleaving results: " ++ show counts)
+    case (lookup (unwords (bothNonempty ++ first ++ second)) paths,
+          lookup (unwords (bothNonempty ++ second ++ first)) paths) of
+        (Just [Proved], Just [Proved]) -> pure ()
+        _ -> fail "Both serial orders must prove the postcondition."
+    replayed <- checkTraces (Just lostUpdate) Generated.verification
+    case replayed of
+        (_, [(trace, [Refuted _])]) | trace Prelude.== unwords lostUpdate -> pure ()
+        _ -> fail ("Expected to replay exactly one lost-update counterexample: " ++ show replayed)
