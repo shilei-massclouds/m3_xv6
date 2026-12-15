@@ -39,6 +39,12 @@ integer, use `let limit = 5 :: IntToken`. Arithmetic builds expressions. The
 module's comparison operators return predicates, so hide their Prelude
 counterparts when importing them unqualified.
 
+Combine predicates with `.&&.`. To allocate an integer in a half-open range,
+use `value <- newIntTokenInRange lower upper`. The constructor records an
+obligation that both bounds are available and `lower < upper` before adding
+the restriction on the new value. An invalid range therefore cannot silently
+discard states that were possible before construction.
+
 `Primitives.ID` exposes the opaque `ID` type and `newID :: Proof ID`.
 `newIntToken`, `input`, and `newStringToken` allocate IDs from the same source
 as `newID`, unique within one proof run. A composite constructor can use `newID`

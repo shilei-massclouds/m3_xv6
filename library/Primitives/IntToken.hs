@@ -4,6 +4,7 @@ module Primitives.IntToken
     , Proof
     , ProofResult(..)
     , newIntToken
+    , newIntTokenInRange
     , intTokenID
     , input
     , assume
@@ -13,6 +14,7 @@ module Primitives.IntToken
     , runProof
     , TokenEquality((==), (/=))
     , (<), (<=), (>), (>=)
+    , (.&&.)
     ) where
 
 import Prelude hiding ((==), (/=), (<), (<=), (>), (>=))

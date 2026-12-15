@@ -17,7 +17,7 @@ main():
     let new_offset = global.file.offset
 
     ensures(
-        new_offset == msg0.len + msg1.len &&
+        new_offset == old_offset + msg0.len + msg1.len &&
         new_content[0:old_offset] == old_content[0:old_offset] &&
         new_content[new_offset:] == old_content[new_offset:] &&
         (

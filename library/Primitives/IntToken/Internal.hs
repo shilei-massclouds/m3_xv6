@@ -18,6 +18,12 @@ intTokenID (IntToken _ _ identity) = identity
 
 data Predicate = Predicate SBV.SBool SBV.SBool
 
+infixr 3 .&&.
+
+(.&&.) :: Predicate -> Predicate -> Predicate
+Predicate left leftGuard .&&. Predicate right rightGuard =
+    Predicate (left SBV..&& right) (leftGuard SBV..&& rightGuard)
+
 instance Num IntToken where
     (+) = combine (+)
     (-) = combine (-)
@@ -97,6 +103,14 @@ newID = Proof $ State.state $ \proofState ->
 
 newIntToken :: Proof IntToken
 newIntToken = input "unnamed"
+
+newIntTokenInRange :: IntToken -> IntToken -> Proof IntToken
+newIntTokenInRange lower upper = do
+    let Predicate ordered boundsGuard = lower < upper
+    ensure (Predicate (boundsGuard SBV..&& ordered) (SBV.literal True))
+    value <- newIntToken
+    assume (value >= lower .&&. value < upper)
+    pure value
 
 input :: String -> Proof IntToken
 input label = do

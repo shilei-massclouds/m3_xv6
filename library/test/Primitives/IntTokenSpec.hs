@@ -43,6 +43,34 @@ testCases =
         assume (right <= 3)
         ensure (left + right == 5)
 
+    , proofCase "fresh-half-open-range" (replicate 6 Proved) $ do
+        single <- newIntTokenInRange 2 3
+        ensure (single == 2)
+        lower <- input "lower"
+        value <- newIntTokenInRange lower (lower + 2)
+        ensure (value >= lower .&&. value < lower + 2)
+        let (atLower, aboveLower) = refineBy (== lower) value
+        ensure (atLower == lower)
+        ensure (aboveLower == lower + 1)
+
+    , proofCase "range-cannot-hide-an-invalid-bound" [Refuted [("upper", 0)], Proved] $ do
+        upper <- input "upper"
+        assume (upper >= 0)
+        _ <- newIntTokenInRange 0 upper
+        ensure (upper > 0)
+
+    , proofCase "range-rejects-a-bound-unavailable-in-some-states" [Refuted [("bound", -1)]] $ do
+        bound <- input "bound"
+        assume (bound >= -1)
+        let (nonnegative, _) = refineBy (>= 0) bound
+        _ <- newIntTokenInRange nonnegative (nonnegative + 1)
+        pure ()
+
+    , proofCase "predicate-conjunction-retains-guards" [Unreachable] $ do
+        initial <- newIntToken
+        let (positive, rest) = refineBy (> 0) initial
+        ensure (positive > 0 .&&. rest <= 0)
+
     , proofCase "remaining-count" [Proved, Proved] $ do
         initial <- input "initial"
         used <- input "used"
