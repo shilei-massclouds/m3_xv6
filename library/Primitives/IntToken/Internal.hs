@@ -19,10 +19,15 @@ intTokenID (IntToken _ _ identity) = identity
 data Predicate = Predicate SBV.SBool SBV.SBool
 
 infixr 3 .&&.
+infixr 2 .||.
 
 (.&&.) :: Predicate -> Predicate -> Predicate
 Predicate left leftGuard .&&. Predicate right rightGuard =
     Predicate (left SBV..&& right) (leftGuard SBV..&& rightGuard)
+
+(.||.) :: Predicate -> Predicate -> Predicate
+Predicate left leftGuard .||. Predicate right rightGuard =
+    Predicate (left SBV..|| right) (leftGuard SBV..&& rightGuard)
 
 instance Num IntToken where
     (+) = combine (+)

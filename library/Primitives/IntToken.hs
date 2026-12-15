@@ -14,7 +14,7 @@ module Primitives.IntToken
     , runProof
     , TokenEquality((==), (/=))
     , (<), (<=), (>), (>=)
-    , (.&&.)
+    , (.&&.), (.||.)
     ) where
 
 import Prelude hiding ((==), (/=), (<), (<=), (>), (>=))

@@ -3,6 +3,11 @@ name: int-token-proof
 version: 0.1.0.0
 build-type: Simple
 
+flag generated
+    description: Compile the translated sources instead of the handwritten example
+    default: False
+    manual: True
+
 library
     hs-source-dirs: library
     exposed-modules: Primitives.ID, Primitives.IntToken, Primitives.StringToken
@@ -12,7 +17,10 @@ library
     ghc-options: -Wall
 
 executable int-token-proof
-    hs-source-dirs: build/main
+    if flag(generated)
+        hs-source-dirs: build/generated
+    else
+        hs-source-dirs: build/main
     main-is: Main.hs
     other-modules: File, Proc
     build-depends: base >= 4.16 && < 5, int-token-proof

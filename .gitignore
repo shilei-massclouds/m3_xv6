@@ -4,3 +4,5 @@
 /main
 /dist-newstyle/
 /build/dist-newstyle/
+/build/generated/
+/translator/__pycache__/
