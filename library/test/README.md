@@ -6,21 +6,22 @@ dependencies; Z3 is a separate executable.
 From the repository root:
 
 ```sh
-make run                    # Build and run the example in build/main/Main.hs
+make run                    # Translate, build, and run the proof in fs/__verify__.spec
 make test                   # Run all regression tests
 make test CASE=ID           # Run every test for ID
 make test CASE=IntToken     # Run every test for IntToken
 make test CASE=StringToken  # Run every test for StringToken
+make test CASE=Schedule     # Run the generated-code scheduling tests
 make list-tests             # List the available test objects
 ```
 
-The root Makefile delegates testing to `library/test/Makefile`. You can also
-invoke it directly with `make -C library/test test CASE=IntToken`. `CASE` selects
-an object, not an individual test such as `refinement`.
+The root Makefile delegates primitive tests to `library/test/Makefile`. You can
+also invoke it directly with `make -C library/test test CASE=IntToken`. `CASE`
+selects an object, not an individual test such as `refinement`.
 
 The Make targets put Cabal artifacts in `build/dist-newstyle/`. `make clean`
-removes those artifacts without touching the hand-written `build/main/Main.hs`,
-which will become translation output once the translator is available.
+removes those artifacts. Generated Haskell goes in `build/generated/` and
+`build/translator-test/` and is not tracked by Git.
 
 `Primitives/IntTokenSpec.hs` contains focused regression tests.
 `Primitives/IntTokenScenarios.hs` contains complete proof scenarios, including

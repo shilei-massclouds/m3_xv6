@@ -1,6 +1,8 @@
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 
+module Main where
+
 import Prelude hiding ((==), (/=), (<), (<=), (>), (>=), id)
 import qualified Prelude
 import Control.Monad (foldM)
