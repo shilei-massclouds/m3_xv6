@@ -12,6 +12,7 @@ class Line:
     path: Path
     number: int
     text: str
+    indent: int
 
     def error(self, message):
         return SpecError(f"{self.path}:{self.number}: {message}")
@@ -22,6 +23,12 @@ class Section:
     header: Line
     body: list[Line]
 
+    def flat_body(self):
+        for line in self.body:
+            if line.indent != self.body[0].indent:
+                raise line.error("nested blocks are only supported in methods")
+        return self.body
+
 
 def sections(path):
     source = path.read_text(encoding="utf-8")
@@ -29,27 +36,21 @@ def sections(path):
     result = []
     pending = None
     depth = 0
-    body_indent = None
     for number, raw in enumerate(source.splitlines(), 1):
         text = raw.strip()
         if not text:
             continue
-        line = Line(path, number, text)
         indent = len(raw) - len(raw.lstrip())
+        line = Line(path, number, text, indent)
         if pending is not None:
-            line = Line(path, pending.number, f"{pending.text} {text}")
+            line = Line(path, pending.number, f"{pending.text} {text}", pending.indent)
         elif not indent:
             if not text.endswith(":"):
                 raise line.error("expected a section or function header")
             result.append(Section(line, []))
-            body_indent = None
             continue
         elif not result:
             raise line.error("expected a section before this statement")
-        elif body_indent is None:
-            body_indent = indent
-        elif indent != body_indent:
-            raise line.error("nested blocks are not supported yet")
 
         depth += sum(text.count(mark) for mark in "([")
         depth -= sum(text.count(mark) for mark in ")]")

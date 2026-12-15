@@ -7,6 +7,7 @@ import qualified Prelude
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.State.Strict (StateT, modify', runStateT)
 import qualified Control.Monad.Trans.State.Strict as State
+import Data.Maybe (catMaybes)
 import qualified Data.SBV as SBV
 import qualified Data.SBV.Control as SMT
 import Primitives.ID.Internal (ID(..))
@@ -95,11 +96,12 @@ newtype Proof result = Proof (StateT ProofState SBV.Symbolic result)
 data ProofState = ProofState
     { proofInputs :: [(String, SBV.SInteger)]
     , proofPremises :: SBV.SBool
+    , proofPath :: SBV.SBool
     , proofObligations :: [Obligation]
     , proofNextID :: !Integer
     }
 
-data Obligation = Obligation [(String, SBV.SInteger)] SBV.SBool Predicate
+data Obligation = Obligation [(String, SBV.SInteger)] SBV.SBool SBV.SBool Predicate
 
 newID :: Proof ID
 newID = Proof $ State.state $ \proofState ->
@@ -132,31 +134,51 @@ assume :: Predicate -> Proof ()
 assume (Predicate condition guard) = Proof $ modify' $ \state ->
     state {proofPremises = proofPremises state SBV..&& guard SBV..&& condition}
 
+underPath :: SBV.SBool -> Proof () -> Proof ()
+underPath condition action = do
+    parent <- Proof State.get
+    Proof $ modify' $ \state -> state {proofPath = proofPath parent SBV..&& condition}
+    action
+    Proof $ modify' $ \state -> state
+        { proofInputs = proofInputs parent
+        , proofPremises = proofPremises parent
+        , proofPath = proofPath parent
+        }
+
 class Assertion condition where
     ensure :: condition -> Proof ()
 
 instance Assertion Predicate where
     ensure predicate = Proof $ modify' $ \state ->
-        let obligation = Obligation (proofInputs state) (proofPremises state) predicate
+        let obligation = Obligation (proofInputs state) (proofPremises state) (proofPath state) predicate
         in state {proofObligations = obligation : proofObligations state}
 
 checkProof :: Proof () -> IO [ProofResult]
 checkProof (Proof program) = SBV.runSMTWith SBV.z3 $ do
-    ((), state) <- runStateT program (ProofState [] (SBV.literal True) [] 0)
-    SMT.query $ traverse checkObligation (reverse (proofObligations state))
+    ((), state) <- runStateT program (ProofState [] (SBV.literal True) (SBV.literal True) [] 0)
+    SMT.query $ catMaybes <$> traverse checkObligation (reverse (proofObligations state))
 
-checkObligation :: Obligation -> SMT.Query ProofResult
-checkObligation (Obligation inputs premises (Predicate conclusion guard)) = do
+checkObligation :: Obligation -> SMT.Query (Maybe ProofResult)
+checkObligation (Obligation inputs premises path (Predicate conclusion guard)) = do
     premiseStatus <- SMT.checkSatAssuming [premises]
     case premiseStatus of
-        SMT.Unsat -> pure InconsistentAssumptions
+        SMT.Unsat -> pure (Just InconsistentAssumptions)
         SMT.Sat -> do
-            branchStatus <- SMT.checkSatAssuming [premises, guard]
-            case branchStatus of
-                SMT.Unsat -> pure Unreachable
-                SMT.Sat -> checkConclusion [premises, guard] inputs conclusion
-                _ -> pure Inconclusive
-        _ -> pure Inconclusive
+            pathStatus <- if SBV.unliteral path Prelude.== Just True
+                then pure SMT.Sat else SMT.checkSatAssuming context
+            case pathStatus of
+                SMT.Unsat -> pure Nothing
+                SMT.Sat -> Just <$> checkGuarded
+                _ -> pure (Just Inconclusive)
+        _ -> pure (Just Inconclusive)
+  where
+    context = [premises, path]
+    checkGuarded = do
+        status <- SMT.checkSatAssuming (guard : context)
+        case status of
+            SMT.Unsat -> pure Unreachable
+            SMT.Sat -> checkConclusion (guard : context) inputs conclusion
+            _ -> pure Inconclusive
 
 checkConclusion :: [SBV.SBool] -> [(String, SBV.SInteger)] -> SBV.SBool -> SMT.Query ProofResult
 checkConclusion context inputs conclusion = do

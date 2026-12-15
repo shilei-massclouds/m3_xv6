@@ -3,7 +3,13 @@ props:
 
 deliver(message: String) -> Int:
     let previous = self.contents
-    self.contents = message
-    let delivered = self.contents
-    self.contents = previous ++ delivered
-    RETURN delivered.len
+    IF message.len == 0:
+        RETURN 0
+    ELSE:
+        self.contents = message
+        let delivered = self.contents
+        IF delivered.len >= 1:
+            self.contents = previous ++ delivered
+        ELSE:
+            self.contents = previous
+    RETURN message.len

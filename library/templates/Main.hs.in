@@ -11,6 +11,7 @@ import Primitives.ID (ID, newID)
 import Primitives.IntToken
 import qualified Primitives.StringToken as Strings
 import ${process_type} (Cursor(..), CursorUpdate(..), Local(..), ${process_type}(..), lookupStep, new${process_type})
+import Verification.Paths (Choice, Paths, forPaths, forSelectedPath, onPath)
 
 ${global_record}
 
@@ -28,17 +29,17 @@ ${get_slots}
 setProc :: ProcSlot -> ${process_type} -> Global -> Global
 ${set_slots}
 
-runStep :: ProcSlot -> Global -> Either String (Global, Maybe CursorUpdate)
+runStep :: ProcSlot -> Global -> Paths (Global, Maybe CursorUpdate)
 runStep slot global =
     case current.cursor of
-        Done -> Right (global, Nothing)
+        Done -> pure (global, Nothing)
         At position -> case lookupStep position current of
-            Nothing -> Left (show slot ++ ": no step at cursor " ++ show position)
-            Just step ->
-                let (nextArgs, nextProps, nextShared, cursorUpdate) =
-                        step (current.args, current.props, global.${shared_field})
-                    updated = current {args = nextArgs, props = nextProps}
-                in Right (setProc slot updated (global {${shared_field} = nextShared}), Just cursorUpdate)
+            Nothing -> error (show slot ++ ": no step at cursor " ++ show position)
+            Just step -> do
+                (nextArgs, nextProps, nextShared, cursorUpdate) <-
+                    step (current.args, current.props, global.${shared_field})
+                let updated = current {args = nextArgs, props = nextProps}
+                pure (setProc slot updated (global {${shared_field} = nextShared}), Just cursorUpdate)
   where
     current = getProc slot global
 
@@ -58,20 +59,28 @@ updateCursor slot cursorUpdate global =
     current = getProc slot global
     move next = Right (setProc slot (current {cursor = next}) global)
 
-schedule :: [ProcSlot] -> Global -> Either String Global
+schedule :: [ProcSlot] -> Global -> Paths Global
 schedule slots global
-    | all finished slots = Right global
+    | all finished slots = pure global
     | otherwise = foldM (flip runTurn) global slots >>= schedule slots
   where
     finished slot = (getProc slot global).cursor Prelude.== Done
     runTurn slot current = do
         (updated, cursorUpdate) <- runStep slot current
         case cursorUpdate of
-            Nothing -> Right updated
-            Just instruction -> updateCursor slot instruction updated
+            Nothing -> pure updated
+            Just instruction -> either error pure (updateCursor slot instruction updated)
+
+verification :: Paths ()
+verification = do
+${body}
+
+verifyPath :: [Choice] -> IO ()
+verifyPath choices = do
+    runProof (forSelectedPath choices verification pure)
+    putStrLn ("Selected spec path checked: " ++ show choices)
 
 main :: IO ()
 main = do
-    runProof $$ do
-${body}
+    runProof (forPaths verification pure)
     putStrLn "Spec assertions proved."

@@ -4,6 +4,8 @@ props:
     offset: Int = newIntInRange(0, content.len + 1)
 
 write(bytes: String) -> Int:
+    IF bytes.len == 0:
+        RETURN 0
     let content = self.content
     let offset = self.offset
     let new_offset = offset + bytes.len

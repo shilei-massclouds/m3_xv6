@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import argparse
 import re
 import sys
@@ -34,6 +36,14 @@ class Model:
     entry: Section | None
 
 
+@dataclass(frozen=True)
+class Conditional:
+    line: Line
+    condition: Expr
+    yes: list[Line | Conditional]
+    no: list[Line | Conditional]
+
+
 def module_name(path):
     if path.stem == "__verify__":
         return "Main"
@@ -46,7 +56,7 @@ def module_name(path):
 def fields(section):
     result = []
     names = {"id"}
-    for line in section.body:
+    for line in section.flat_body():
         match = re.fullmatch(rf"([a-z][A-Za-z0-9_]*)\s*:\s*({IDENTIFIER})\s*=\s*(.+)", line.text)
         if not match:
             raise line.error("expected a named field with a type and initializer")
@@ -129,43 +139,117 @@ def initialized_props(props):
     return "".join(initializers), [f"{name} = {value}" for name, value in bindings.items()]
 
 
-def method_body(section, bindings, props):
-    bindings = bindings.copy()
-    definitions = []
-    receiver_version = 0
-    for index, line in enumerate(section.body, 1):
-        if line.text.startswith("RETURN "):
-            if index != len(section.body):
-                raise line.error("RETURN must be the last statement of a method")
-            value = render(expression(line, line.text.removeprefix("RETURN ")), line, bindings)
-            result = f"({bindings['self']}, {value})"
-            if not definitions:
-                return f"    {result}"
-            return "    let " + "\n        ".join(definitions) + f"\n    in {result}"
-
-        statement = re.fullmatch(r"(let\s+|self\.)([a-z][A-Za-z0-9_]*)\s*=\s*(.+)", line.text)
-        if not statement:
-            raise line.error("expected let, self.<property> assignment, or RETURN in method")
-        target, name, rhs = statement.groups()
-        if target == "self.":
-            if name not in props:
-                raise line.error(f"unknown or read-only property: {name}")
-            value = render(expression(line, rhs), line, bindings)
-            receiver_version += 1
-            receiver = f"receiver{receiver_version}"
-            definitions.append(f"{receiver} = {bindings['self']} {{{name} = {value}}}")
-            bindings["self"] = receiver
-        else:
-            if name == "self":
-                raise line.error("self is reserved")
-            value = render(expression(line, rhs), line, bindings)
-            local = f"value{index}_{name}"
-            definitions.append(f"{local} = {value}")
-            bindings[name] = local
-    raise section.header.error("method requires a final RETURN expression")
+def method_block(lines, start):
+    indent = lines[start].indent
+    statements = []
+    while start < len(lines) and lines[start].indent >= indent:
+        line = lines[start]
+        if line.indent != indent:
+            raise line.error("unexpected indentation in method")
+        if line.text == "ELSE:":
+            break
+        start += 1
+        match = re.fullmatch(r"IF\s+(.+):", line.text)
+        if not match:
+            statements.append(line)
+            continue
+        if start == len(lines) or lines[start].indent <= indent:
+            raise line.error("IF requires an indented body")
+        yes, start = method_block(lines, start)
+        no = []
+        if start < len(lines) and lines[start].indent == indent and lines[start].text == "ELSE:":
+            otherwise = lines[start]
+            start += 1
+            if start == len(lines) or lines[start].indent <= indent:
+                raise otherwise.error("ELSE requires an indented body")
+            no, start = method_block(lines, start)
+        condition = expression(line, match[1])
+        statements.append(Conditional(line, condition, yes, no))
+    return statements, start
 
 
-def object_source(spec):
+def falls_through(statements):
+    for statement in statements:
+        if isinstance(statement, Conditional):
+            if not falls_through(statement.yes) and not falls_through(statement.no):
+                return False
+        elif statement.text.startswith("RETURN "):
+            return False
+    return True
+
+
+def mentions_self(expr):
+    return expr == Expr("name", "self") or any(map(mentions_self, expr.children))
+
+
+def parse_method_body(section):
+    if not section.body:
+        raise section.header.error("method requires a RETURN expression")
+    statements, end = method_block(section.body, 0)
+    if end != len(section.body):
+        raise section.body[end].error("unexpected ELSE or indentation in method")
+    if falls_through(statements):
+        raise section.header.error("every path in a method must RETURN a value")
+    return statements
+
+
+def method_body(statements, bindings, props, points):
+    def emit_block(block, inherited, indent, continuation):
+        local = inherited.copy()
+        emitted = []
+        for index, statement in enumerate(block):
+            receiver = local["self"]
+            remaining = block[index + 1:]
+            if isinstance(statement, Conditional):
+                line = statement.line
+                if mentions_self(statement.condition):
+                    raise line.error("read self properties into locals before IF")
+                condition = render(statement.condition, line, local)
+                next_block = continuation
+                if remaining:
+                    if not falls_through([statement]):
+                        raise line.error("statements after IF are unreachable")
+                    next_block = f"afterIf{line.number}"
+                    next_receiver = f"receiverAfter{line.number}"
+                    emitted.append(f"{indent}let {next_block} {next_receiver} = do")
+                    emitted.extend(emit_block(remaining, local | {"self": next_receiver}, indent + "        ", continuation))
+                emitted.append(f"{indent}branch {points[line]} {condition}")
+                for arm in (statement.yes, statement.no):
+                    emitted.append(f"{indent}    (do")
+                    emitted.extend(emit_block(arm, local, indent + "        ", next_block))
+                    emitted.append(f"{indent}    )")
+                return emitted
+
+            line = statement
+            if line.text.startswith("RETURN "):
+                if remaining:
+                    raise line.error("statements after RETURN are unreachable")
+                value = render(expression(line, line.text.removeprefix("RETURN ")), line, local)
+                return emitted + [f"{indent}pure ({receiver}, {value})"]
+
+            assignment = re.fullmatch(r"(let\s+|self\.)([a-z][A-Za-z0-9_]*)\s*=\s*(.+)", line.text)
+            if not assignment:
+                raise line.error("expected let, self.<property> assignment, IF, or RETURN in method")
+            target, name, rhs = assignment.groups()
+            value = render(expression(line, rhs), line, local)
+            if target == "self.":
+                if name not in props:
+                    raise line.error(f"unknown or read-only property: {name}")
+                new_receiver = f"receiver{line.number}"
+                emitted.append(f"{indent}let {new_receiver} = {receiver} {{{name} = {value}}}")
+                local["self"] = new_receiver
+            else:
+                if name == "self":
+                    raise line.error("self is reserved")
+                bound = f"value{line.number}_{name}"
+                emitted.append(f"{indent}let {bound} = {value}")
+                local[name] = bound
+        return emitted + [f"{indent}{continuation} {local['self']}"]
+
+    return "\n".join(emit_block(statements, bindings, "    ", None))
+
+
+def object_source(spec, points):
     methods = []
     names = []
     props = {prop.name for prop in spec.props}
@@ -191,34 +275,42 @@ def object_source(spec):
         arguments = ", ".join(bindings.values())
         if params:
             arguments = f"({arguments})"
-        body = method_body(section, bindings, props)
-        methods.append(f"{method_name} :: {signature} -> ({spec.name}, {result})\n"
-                       f"{method_name} {arguments} =\n{body}\n")
+        body = method_body(parse_method_body(section), bindings, props, points)
+        methods.append(f"{method_name} :: {signature} -> Paths ({spec.name}, {result})\n"
+                       f"{method_name} {arguments} = do\n{body}\n")
     exports = ", ".join([f"{spec.name}(..)", f"new{spec.name}", *names])
     members = ["id :: ID"] + [f"{prop.name} :: {haskell_type(prop.type_name, prop.line)}" for prop in spec.props]
     initializers, assignments = initialized_props(spec.props)
     fields_text = ", ".join(["id = identity", *assignments])
-    return (f"{{-# LANGUAGE OverloadedRecordDot #-}}\n\nmodule {spec.name} ({exports}) where\n\n{IMPORTS}\n\n"
+    path_imports = "Paths, branch" if any(line in points for method in spec.methods for line in method.body) else "Paths"
+    imports = f"import Verification.Paths ({path_imports})\n" if methods else ""
+    return (f"{{-# LANGUAGE OverloadedRecordDot #-}}\n\nmodule {spec.name} ({exports}) where\n\n{IMPORTS}\n"
+            f"{imports}\n"
             f"{record(spec.name, members)}\n\nnew{spec.name} :: Proof {spec.name}\nnew{spec.name} = do\n"
             f"    identity <- newID\n{initializers}    pure {spec.name} {{{fields_text}}}\n\n"
             + "\n".join(methods)).rstrip() + "\n"
 
 
-def process_source(spec, shared):
-    name = spec.name
-    steps = []
-    for index, line in enumerate(spec.entry.body):
+def entry_calls(spec, shared):
+    for line in spec.entry.flat_body():
         call = expression(line)
         if call.kind != "call":
             raise line.error("expected a call to a method of the shared object")
         callee, *args = call.children
         if callee.kind != "field" or callee.children != (Expr("field", shared.name, (Expr("name", "global"),)),):
             raise line.error(f"expected a call on global.{shared.name}")
+        yield line, callee.value, args
+
+
+def process_source(spec, shared):
+    name = spec.name
+    steps = []
+    for index, (line, method, args) in enumerate(entry_calls(spec, shared)):
         arguments = ["shared", *(render(arg, line, {"self": "local"}) for arg in args)]
         argument = arguments[0] if not args else f"({', '.join(arguments)})"
-        steps.append(f"step{index} :: Step\nstep{index} (currentArgs, local, shared) =\n"
-                     f"    let (nextShared, _) = {shared.type_name}.{callee.value} {argument}\n"
-                     "    in (currentArgs, local, nextShared, Advance)\n")
+        steps.append(f"step{index} :: Step\nstep{index} (currentArgs, local, shared) = do\n"
+                     f"    (nextShared, _) <- {shared.type_name}.{method} {argument}\n"
+                     "    pure (currentArgs, local, nextShared, Advance)\n")
     members = [f"{prop.name} :: {haskell_type(prop.type_name, prop.line)}" for prop in spec.props]
     local = record("Local", members) if members else "data Local = Local"
     initializers, assignments = initialized_props(spec.props)
@@ -231,6 +323,7 @@ module {name} (Cursor(..), CursorUpdate(..), Local(..), {name}(..), lookupStep, 
 
 import qualified {shared.type_name}
 {IMPORTS}
+import Verification.Paths (Paths)
 
 {local}
 
@@ -238,7 +331,7 @@ data Cursor = At Int | Done deriving (Eq)
 
 data CursorUpdate = Advance | Jump Int | Finish
 
-type Step = ((), Local, {shared.type_name}.{shared.type_name}) -> ((), Local, {shared.type_name}.{shared.type_name}, CursorUpdate)
+type Step = ((), Local, {shared.type_name}.{shared.type_name}) -> Paths ((), Local, {shared.type_name}.{shared.type_name}, CursorUpdate)
 
 {record(name, ['id :: ID', 'steps :: [Step]', 'cursor :: Cursor', 'args :: ()', 'props :: Local'])}
 
@@ -268,8 +361,9 @@ def main_body(section, processes, slots):
     version = 0
     bindings = {"global": "global0"}
     local_versions = {}
-    body = ["        global0 <- newGlobal"]
-    lines = iter(section.body)
+    body = ["    global0 <- onPath newGlobal"]
+    schedules = []
+    lines = iter(section.flat_body())
     for line in lines:
         text = line.text
         if text.startswith("let "):
@@ -280,7 +374,7 @@ def main_body(section, processes, slots):
             value = render(expression(line, source), line, bindings, process_props)
             local_versions[name] = local_versions.get(name, 0) + 1
             generated = f"value{local_versions[name]}_{name}"
-            body.append(f"        let {generated} = {value}")
+            body.append(f"    let {generated} = {value}")
             bindings[name] = generated
         elif text.startswith("START "):
             targets = scheduled_targets(line, "START", slots)
@@ -292,18 +386,15 @@ def main_body(section, processes, slots):
             current = bindings["global"]
             version += 1
             bindings["global"] = f"global{version}"
-            body.extend([
-                f"        global{version} <- case schedule [{', '.join(targets)}] {current} of",
-                "            Left message -> error message",
-                "            Right nextGlobal -> pure nextGlobal",
-            ])
+            body.append(f"    global{version} <- schedule [{', '.join(targets)}] {current}")
+            schedules.append(targets)
         elif text.startswith("ensures(") and text.endswith(")"):
             result = render(expression(line, text[8:-1]), line, bindings, process_props)
-            body.append(f"        ensure {result}")
+            body.append(f"    onPath (ensure {result})")
         else:
             raise line.error("unsupported statement in main()")
-    body.append("        pure ()")
-    return "\n".join(body)
+    body.append("    pure ()")
+    return "\n".join(body), schedules
 
 
 def main_source(path, models, template):
@@ -329,11 +420,51 @@ def main_source(path, models, template):
     assignments = ", ".join(["id = identity", *(f"{field.name} = initial_{field.name}" for field in globals_)])
     get_slots = "\n".join(f"getProc {slot} global = global.{name}" for name, slot in slots.items())
     set_slots = "\n".join(f"setProc {slot} proc global = global {{{name} = proc}}" for name, slot in slots.items())
+    body, schedules = main_body(blocks[1], processes, slots)
     main = template.substitute(shared_type=shared[0].type_name, shared_field=shared[0].name,
                                process_type=process_type, global_record=record("Global", members),
                                initializers=initializers, assignments=assignments, slots=" | ".join(slots.values()),
-                               get_slots=get_slots, set_slots=set_slots, body=main_body(blocks[1], processes, slots))
-    return main, shared[0]
+                               get_slots=get_slots, set_slots=set_slots, body=body)
+    return main, shared[0], processes, schedules
+
+
+def method_routes(block, points, prefix=()):
+    for index, statement in enumerate(block):
+        if isinstance(statement, Conditional):
+            point = points[statement.line]
+            for arm, branch in enumerate((statement.yes, statement.no), 1):
+                yield from method_routes(branch + block[index+1:], points, prefix + ((point, arm),))
+            return
+        if statement.text.startswith("RETURN "):
+            break
+    yield prefix
+
+
+def path_sources(shared, processes, schedules, points, models):
+    if not points:
+        return {}
+    methods = {section.header.text.split("(", 1)[0]: list(method_routes(parse_method_body(section), points))
+               for section in models[shared.type_name].methods}
+    proc = next(iter(processes.values()))
+    calls = list(entry_calls(proc, shared))
+    routes = [()]
+    finished = set()
+    for targets in schedules:
+        active = list(filter(lambda target: target not in finished, targets))
+        for line, method, _ in calls:
+            if active and method not in methods:
+                raise line.error(f"unknown method: {method}")
+            for _target in active:
+                routes = [route + tail for route in routes for tail in methods[method]]
+        finished.update(active)
+
+    sources = {}
+    for route in filter(None, routes):
+        name = "Path_" + "_".join(f"P{point}B{arm}" for point, arm in route)
+        choices = ", ".join(f"({point}, {arm})" for point, arm in route)
+        sources[name] = (f"module {name} (main) where\n\nimport qualified Main as Generated\n\n"
+                         f"main :: IO ()\nmain = Generated.verifyPath [{choices}]\n")
+    return sources
 
 
 def translate(source_dir, output_dir, template_dir):
@@ -349,13 +480,27 @@ def translate(source_dir, output_dir, template_dir):
             raise SpecError(f"{path}: duplicate module name: {name}")
         models[name] = model(path, name)
     template = Template((template_dir / "Main.hs.in").read_text(encoding="utf-8"))
-    main, shared = main_source(entry, models, template)
-    outputs = {name: process_source(spec, shared) if spec.entry is not None else object_source(spec)
+    main, shared, processes, schedules = main_source(entry, models, template)
+    points = {line: number for number, line in enumerate(
+        (line for spec in models.values() for method in spec.methods for line in method.body
+         if re.fullmatch(r"IF\s+(.+):", line.text)), 1)}
+    outputs = {name: process_source(spec, shared) if spec.entry is not None else object_source(spec, points)
                for name, spec in models.items()}
     outputs["Main"] = main
+    paths = path_sources(shared, processes, schedules, points, models)
     output_dir.mkdir(parents=True, exist_ok=True)
     for name, body in outputs.items():
         path = output_dir / f"{name}.hs"
+        path.write_text(body, encoding="utf-8")
+        print(path)
+    path_dir = output_dir / "paths"
+    if paths:
+        path_dir.mkdir(exist_ok=True)
+    for path in path_dir.glob("Path_*.hs"):
+        if path.stem not in paths and re.fullmatch(r"Path_(P[0-9]+B[0-9]+_)*P[0-9]+B[0-9]+", path.stem):
+            path.unlink()
+    for name, body in paths.items():
+        path = path_dir / f"{name}.hs"
         path.write_text(body, encoding="utf-8")
         print(path)
 
