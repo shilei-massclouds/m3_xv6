@@ -3,12 +3,14 @@
 module FileSpec (main) where
 
 import Prelude hiding ((==), (>=))
+import Data.List (isPrefixOf, isSuffixOf)
 import qualified File
 import qualified Main as Generated
 import qualified Prelude
 import Primitives.IntToken (IntToken, Predicate, Proof, ProofResult(..), ensure, runProof, (.&&.), (==), (>=))
 import qualified Primitives.StringToken as Strings
 import Verification.Paths (Paths, branch, checkTraces, forPaths)
+import qualified Verification.Steps as VM
 
 main :: IO ()
 main = do
@@ -69,32 +71,46 @@ checkWhen condition paths verify =
 
 interleavings :: IO ()
 interleavings = do
-    let accesses slot =
-            map ((slot ++ ":") ++) ["file.spec:10:read-content", "file.spec:11:read-offset", "spinlock.spec:6:swap_until"]
-            ++ ["P2B1"]
-            ++ map ((slot ++ ":") ++) ["file.spec:14:write-content", "file.spec:15:write-offset", "spinlock.spec:9:store_notify"]
+    let attempt slot = access slot "spinlock.spec" "swap_until"
+        acquire slot = [attempt slot, "P2B1"]
+        critical slot = map (access slot "file.spec")
+            ["read-content", "read-offset", "write-content", "write-offset"]
+        release slot = [access slot "spinlock.spec" "store_notify"]
+        accesses slot = acquire slot ++ critical slot ++ release slot
         first = accesses "Proc0"
         second = accesses "Proc1"
         bothNonempty = ["P1B2", "P1B2"]
-        lostUpdate = bothNonempty ++ take 2 first ++ take 2 second ++ drop 2 first ++ drop 2 second
-    mapM_ (checkReplay True) [bothNonempty ++ first ++ second, bothNonempty ++ second ++ first]
-    checkReplay False lostUpdate
-    -- A failed attempt can interleave the holder's writes, then wait until release.
-    let waiting = bothNonempty ++ take 2 first ++ take 2 second ++ take 3 (drop 2 first)
-            ++ ["Proc1:spinlock.spec:6:swap_until", "P2B2"] ++ drop 5 first ++ drop 2 second
-    checkReplay False waiting
+        -- The contender fails between the holder's writes, waits, then retries
+        -- after release before reading either field.
+        waiting holder contender = bothNonempty ++ acquire holder ++ take 3 (critical holder)
+            ++ [attempt contender, "P2B2"] ++ drop 3 (critical holder)
+            ++ release holder ++ accesses contender
+    mapM_ checkReplay
+        [ bothNonempty ++ first ++ second
+        , bothNonempty ++ second ++ first
+        , waiting "Proc0" "Proc1"
+        , waiting "Proc1" "Proc0"
+        ]
     (setup, paths) <- checkTraces Nothing Generated.verification
-    case ([() | (_, [Proved]) <- paths], [() | (_, [Refuted _]) <- paths]) of
-        (_ : _, _ : _) | all (Prelude.== Proved) setup,
-            all (\(_, results) -> case results of [Proved] -> True; [Refuted _] -> True; _ -> False) paths -> pure ()
-        _ -> fail ("All File paths should complete, including stale-read counterexamples: " ++ show (setup, paths))
+    if not (null paths) && all (Prelude.== Proved) setup
+        && all ((Prelude.== [Proved]) . snd) paths
+        then pure () else fail ("All protected File paths should complete and prove: " ++ show (setup, paths))
   where
-    checkReplay expected decisions = do
+    checkReplay decisions = do
         (setup, paths) <- checkTraces (Just decisions) (Generated.verificationWithLimit 48)
         case paths of
-            [(trace, [result])] | trace Prelude.== unwords decisions, all (Prelude.== Proved) setup ->
-                case (expected, result) of
-                    (True, Proved) -> pure ()
-                    (False, Refuted _) -> pure ()
-                    _ -> fail ("Unexpected replay result: " ++ show result)
-            _ -> fail ("Expected exactly the selected path: " ++ show (setup, paths))
+            [(trace, [Proved])] | trace Prelude.== unwords decisions, all (Prelude.== Proved) setup -> pure ()
+            _ -> fail ("Expected exactly the selected path to prove: " ++ show (setup, paths))
+
+-- Resolve source locations from the generated labels so blank lines in a spec
+-- do not change the replay expectations.
+access :: String -> String -> String -> String
+access slot file operation = case
+    [label | instruction <- File.program,
+        label <- case instruction of
+            VM.Shared name _ -> [name]
+            VM.SharedControl name _ _ -> [name]
+            _ -> [],
+        (file ++ ":") `isPrefixOf` label, (":" ++ operation) `isSuffixOf` label] of
+    [label] -> slot ++ ":" ++ label
+    labels -> error ("Expected one access: " ++ show (file, operation, labels))

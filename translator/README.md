@@ -83,9 +83,9 @@ needs NEXTHOP: swap_until itself pauses the instruction until a retry succeeds.
 A lock does not combine its critical section into one instruction. The
 scheduler still explores individual accesses inside it, including another
 process's failed acquire attempt between the holder's writes. The current
-`fs/file.spec` intentionally reads content and offset before acquiring the
-lock. Its stale snapshots still yield counterexamples; the verifier does not
-move those reads inside the critical section.
+`fs/file.spec` acquires the lock before reading content and offset, keeping
+the full read/compute/write sequence inside the critical section. The next
+successful writer therefore reads the previous writer's updated state.
 
 ## Step limit and proof results
 
@@ -105,8 +105,8 @@ If selected processes remain unfinished but all are BusyCheck, the path is
 reported as `stalled` (`WaitingStalled`) rather than completed or step-limited.
 Its postconditions are not evaluated. The first stalled trace is displayed and
 saved for replay when there is no postcondition counterexample.
-At 48 steps the current File example has 151 paths: 17 proved, 134 refuted,
-zero incomplete and zero stalled.
+At 48 steps the current File example has 15 paths, all proved, with zero
+refuted, incomplete, stalled or inconclusive paths.
 
 The verifier enumerates schedules in one executable. For each complete path,
 the solver checks whether assumptions and path conditions permit the
@@ -116,7 +116,9 @@ are not samples used to establish the proof.
 
 ## Counterexamples and replay
 
-The first counterexample displays shared accesses as spec statements:
+For a refuted spec, the first counterexample displays shared accesses as spec
+statements. This excerpt is from the earlier File version that read offset
+before acquiring the lock:
 
 ```text
 Proc0: let offset = self.offset  (file.spec:11)
@@ -152,10 +154,10 @@ not a module per path.
 object with `CASE=AtomicBool`, `CASE=Steps`, `CASE=Schedule`, `CASE=File` or
 `CASE=SpinLock`. The suites check atomic state/identity, explicit nested pcs,
 deferred one-shot jumps, stack reuse, local-only loops, exact step bounds,
-process selection, boundary writes, serial and stale-read schedules, failed
+process selection, boundary writes, serial and contended File writes, failed
 acquire attempts inside a critical section, replay, and a counter whose reads
-are inside the lock. Counter schedules all complete and prove under the
-default bound. Tests also cover global notifications, unrelated waiters,
+are inside the lock. File and counter schedules all complete and prove under
+the default bound. Tests also cover global notifications, unrelated waiters,
 ordinary stores without notification, waiting stalls, symbolic wait conditions,
 and preserved pcs/locals across suspension. Smaller bounds still stop execution;
 local-only NEXTHOP loops remain protected.

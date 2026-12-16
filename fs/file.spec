@@ -7,11 +7,13 @@ props:
 write(bytes: String) -> Int:
     IF bytes.len == 0:
         RETURN 0
+
+    self.lock.acquire()
     let content = self.content
     let offset = self.offset
     let new_offset = offset + bytes.len
-    self.lock.acquire()
     self.content = content[0:offset] ++ bytes ++ content[new_offset:]
     self.offset = new_offset
     self.lock.release()
+
     RETURN bytes.len
