@@ -6,24 +6,32 @@ dependencies; Z3 is a separate executable.
 From the repository root:
 
 ```sh
-make run                    # Translate, build, and run the proof in fs/__verify__.spec
-make test                   # Run all regression tests
-make test CASE=ID           # Run every test for ID
-make test CASE=IntToken     # Run every test for IntToken
-make test CASE=StringToken  # Run every test for StringToken
-make test CASE=AtomicBool   # Check atomic Boolean transitions and identity
-make test CASE=Steps        # Check pcs, calls, deferred NEXTHOP and step limits
-make test CASE=Schedule     # Run the generated-code scheduling tests
-make test CASE=File         # Run boundary tests for the generated File.write
-make test CASE=SpinLock     # Check a protected counter and bounded spinning
-make list-tests             # List the available test objects
+make run                                   # Translate, build, and run fs/__verify__.spec
+make test                                  # Run all library and translator tests
+make -C library test                        # Run all library tests
+make -C library test CASE=ID                # Run every test for ID
+make -C library test CASE=IntToken          # Run every test for IntToken
+make -C library test CASE=StringToken       # Run every test for StringToken
+make -C library test CASE=AtomicBool        # Check atomic Boolean transitions and identity
+make -C library test CASE=Steps             # Check pcs, calls, deferred NEXTHOP and step limits
+make -C translator test                     # Run all generated-code tests
+make -C translator test CASE=Schedule       # Check process scheduling
+make -C translator test CASE=File           # Check protected File writes and replay
+make -C translator test CASE=SpinLock       # Check a protected counter and bounded spinning
+make list-tests                            # List library objects and translator cases
+make -C library list-tests                  # List library test objects
+make -C translator list-tests               # List translator test cases
 ```
 
-The root Makefile delegates primitive tests to `library/test/Makefile`. You can
-also invoke it directly with `make -C library/test test CASE=IntToken`. `CASE`
-selects an object, not an individual test such as `refinement`.
+The root Makefile calls `library/Makefile` and then `translator/Makefile`.
+Select `CASE` at the corresponding module's entry point; the root `make test`
+is the entry point for all tests. A library `CASE` selects an object, not an
+individual test such as `refinement`. Translator cases prepare their generated
+Haskell before running the selected Cabal test suites.
 
-The Make targets put Cabal artifacts in `build/dist-newstyle/` by default.
+Both module Makefiles invoke Cabal from the repository root and put artifacts
+in `build/dist-newstyle/` by default. `CABAL_BUILDDIR` is resolved relative to
+that root; `CABAL` and `CABAL_BUILDDIR` can be set at either entry point.
 `make clean` removes the configured Cabal build directory and the generated
 Haskell under `build/generated/` and `build/translator-test/`.
 

@@ -150,9 +150,15 @@ not a module per path.
 
 ## Tests and current subset
 
-`make test` includes primitive tests and generated-code suites. Select an
-object with `CASE=AtomicBool`, `CASE=Steps`, `CASE=Schedule`, `CASE=File` or
-`CASE=SpinLock`. The suites check atomic state/identity, explicit nested pcs,
+`make test` runs library tests and then translator tests through their module
+Makefiles. Run `make -C translator test` for all generated-code suites, or
+select `CASE=Schedule`, `CASE=File` or `CASE=SpinLock` there, for example
+`make -C translator test CASE=File`. Use `make -C translator list-tests` to
+list those cases. Each case translates its source before Cabal runs the
+selected suites in one invocation. Library objects are selected separately,
+for example `make -C library test CASE=AtomicBool` or `CASE=Steps`.
+
+The suites check atomic state/identity, explicit nested pcs,
 deferred one-shot jumps, stack reuse, local-only loops, exact step bounds,
 process selection, boundary writes, serial and contended File writes, failed
 acquire attempts inside a critical section, replay, and a counter whose reads

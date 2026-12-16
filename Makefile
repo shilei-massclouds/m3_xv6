@@ -6,7 +6,7 @@ REPLAY_ARGS = $(if $(strip $(REPLAY)),--replay "$$REPLAY") \
               $(if $(strip $(REPLAY_FILE)),--replay-file "$$REPLAY_FILE") \
               $(if $(strip $(MAX_STEPS)),--max-steps "$$MAX_STEPS")
 
-.PHONY: all build run translate test test-schedule test-file test-spinlock list-tests clean
+.PHONY: all build run translate test list-tests clean
 
 all: build
 
@@ -20,33 +20,12 @@ translate:
 	$(PYTHON) translator/translate.py fs build/generated
 
 test:
-ifeq ($(filter Schedule File SpinLock,$(CASE)),)
-	$(MAKE) -C library/test test
-endif
-ifeq ($(filter-out Schedule,$(CASE)),)
-	$(MAKE) test-schedule
-endif
-ifeq ($(filter-out File,$(CASE)),)
-	$(MAKE) test-file
-endif
-ifeq ($(filter-out SpinLock,$(CASE)),)
-	$(MAKE) test-spinlock
-endif
-
-test-schedule:
-	$(PYTHON) translator/translate.py translator/test/schedule build/translator-test/schedule
-	$(CABAL) test --builddir="$(CABAL_BUILDDIR)" schedule-tests --test-show-details=direct
-
-test-file: translate
-	$(CABAL) test --builddir="$(CABAL_BUILDDIR)" file-tests --test-show-details=direct
-
-test-spinlock:
-	$(PYTHON) translator/translate.py translator/test/spinlock build/translator-test/spinlock
-	$(CABAL) test --builddir="$(CABAL_BUILDDIR)" spinlock-tests --test-show-details=direct
+	$(MAKE) -C library test
+	$(MAKE) -C translator test
 
 list-tests:
-	$(MAKE) -C library/test list-tests
-	@printf '%s\n' Schedule File SpinLock
+	$(MAKE) -C library list-tests
+	$(MAKE) -C translator list-tests
 
 clean:
 	$(CABAL) clean --builddir="$(CABAL_BUILDDIR)"
