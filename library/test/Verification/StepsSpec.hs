@@ -12,6 +12,7 @@ import Verification.Steps
 testCases :: [(String, IO ())]
 testCases =
     [ ("NEXTHOP is deferred, consumed once and preserves the caller", deferredHop)
+    , ("atomic NEXTHOP suspends only when entered and returns to the caller", atomicHop)
     , ("all instructions count and exact-bound completion succeeds", instructionLimit)
     , ("a loop without shared accesses is bounded", pureLoop)
     , ("BusyCheck preserves pc and locals without consuming steps", waitingState)
@@ -55,6 +56,39 @@ deferredHop = do
                 , instructionsRun final Prelude.== 12
                 , Just value <- result final -> pure [asInt value == 9]
                 | otherwise -> error "Unexpected pc, stack, events or instruction count"
+
+atomicHop :: IO ()
+atomicHop = do
+    (_, paths) <- checkTraces Nothing $ do
+        first <- advance 7 0 steps (start 0 [])
+        case first of
+            Suspended "before-hop" _ access -> do
+                (afterFirst, resumed, _) <- access 0
+                next <- advance 7 0 steps resumed
+                case next of
+                    Suspended "atomic-hop" paused commit | cursor paused Prelude.== At 5 -> do
+                        (updated, afterHop, _) <- commit afterFirst
+                        done <- advance 7 0 steps afterHop
+                        case done of
+                            Completed final | instructionsRun final Prelude.== 7, Just value <- result final ->
+                                pure [updated == 3 .&&. asInt value == 3]
+                            _ -> error "Atomic successor did not finish and resume its caller"
+                    _ -> error "Atomic NEXTHOP must suspend at RETURN"
+            _ -> error "Atomic NEXTHOP must not suspend before the rest of its method"
+    if map snd paths Prelude.== [[Proved]] then pure () else fail (show paths)
+  where
+    steps =
+        [ Call 3 [] (Just "answer")
+        , Return (get "answer")
+        , Goto 2
+        , AtomicNextHop "atomic-hop" 6 [("amount", const (VInt 2))]
+        , Shared "before-hop" (\counter frame -> (counter + 1, frame))
+        , Return (const (VInt 0))
+        , Shared "inside-hop" (\counter frame ->
+            let updated = counter + asInt (get "amount" frame)
+            in (updated, bind "updated" (VInt updated) frame))
+        , Return (get "updated")
+        ]
 
 instructionLimit :: IO ()
 instructionLimit = do

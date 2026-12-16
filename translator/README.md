@@ -36,6 +36,36 @@ calls and returns execute normally but do not introduce scheduling choices.
 Symbolic `IF` conditions explore both feasible arms. A statically false arm is
 omitted, which avoids expanding impossible spin retries.
 
+## Atomic operation registry
+
+An optional `atomic:` section before `globals:` in `__verify__.spec` lists
+types whose operations may be treated as atomic in this verification:
+
+```text
+atomic:
+    IntToken.*
+    StringToken.*
+    AtomicBool.*
+```
+
+Only `Type.*` entries are supported. This is a trusted declaration, not a
+proof or a lock. Primitive token expressions already execute as indivisible
+value operations. `AtomicBool.*` documents the built-in scheduling granularity:
+each swap, store or store-and-notify is one step, and each `swap_until` attempt
+is one step; the wait and later retries are not part of that step.
+A call to a method on a registered composite type is one scheduling point at its call site:
+the verifier still explores its symbolic branches but does not schedule
+another thread until it returns. Its internal instructions still count
+toward the step limit. A notification is delivered on completion; an atomic
+body that would block cannot complete as one step and is reported as stalled.
+For a `NEXTHOP` to a registered method, the scheduling point occurs when it
+actually transfers control on return.
+
+Leave a type unregistered when verifying its methods against interleavings.
+`File.*` and `SpinLock.*` are absent from `fs/__verify__.spec`, so the verifier
+continues exploring `File.write` and can schedule other threads while a lock
+acquisition waits.
+
 ## AtomicBool, spinlocks and NEXTHOP
 
 `Primitives.AtomicBool` implements `newAtomicBool()` (initially `False`),
@@ -154,7 +184,7 @@ not a module per path.
 
 `make test` runs library tests and then translator tests through their module
 Makefiles. Run `make -C translator test` for all generated-code suites, or
-select `CASE=Schedule`, `CASE=File` or `CASE=SpinLock` there, for example
+select `CASE=Schedule`, `CASE=File`, `CASE=SpinLock` or `CASE=AtomicCalls` there, for example
 `make -C translator test CASE=File`. Use `make -C translator list-tests` to
 list those cases. Each case translates its source before Cabal runs the
 selected suites in one invocation. Library objects are selected separately,

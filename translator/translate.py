@@ -15,6 +15,7 @@ from program import Compiler, TYPES, VALUES
 CONSTRUCTORS = {"newInt": ("newIntToken", 0), "newIntInRange": ("newIntTokenInRange", 2),
                 "newString": ("Strings.newStringToken", 0), "newAtomicBool": ("Atomic.newAtomicBool", 0)}
 OPERATORS = {"&&": ".&&.", "||": ".||.", "++": "Strings.++", "!=": "/="}
+ATOMIC_PRIMITIVES = {"IntToken", "StringToken", "AtomicBool", "BoolToken", "ID"}
 IMPORTS = """import Prelude hiding ((==), (/=), (<), (<=), (>), (>=), id)
 import Primitives.ID (ID, newID)
 import Primitives.IntToken
@@ -185,9 +186,9 @@ def parse_method_body(section):
     return statements
 
 
-def object_source(spec, models, points, process=None, shared=None):
+def object_source(spec, models, points, process=None, shared=None, atomic_types=()):
     compiler = Compiler(spec, models, points, parse_method_body, Conditional, process,
-                        shared.name if shared else None)
+                        shared.name if shared else None, atomic_types)
     code = compiler.build()
     methods = []
     names = []
@@ -315,11 +316,35 @@ def main_body(section, processes, slots):
     return "\n".join(body)
 
 
-def main_source(path, models, template):
+def verification_sections(path):
     blocks = sections(path)
+    atomic = []
+    if blocks and blocks[0].header.text == "atomic:":
+        atomic = blocks[0].flat_body()
+        blocks = blocks[1:]
     if [block.header.text for block in blocks] != ["globals:", "main():"]:
-        raise SpecError(f"{path}: expected globals followed by main()")
-    globals_ = fields(blocks[0])
+        raise SpecError(f"{path}: expected optional atomic section, globals, then main()")
+    return atomic, fields(blocks[0]), blocks[1]
+
+
+def atomic_registry(lines, models):
+    registered = set()
+    for line in lines:
+        wildcard = re.fullmatch(r"([A-Z][A-Za-z0-9_]*)\.\*", line.text)
+        if not wildcard:
+            raise line.error("expected an atomic type wildcard, e.g. IntToken.*")
+        name = wildcard[1]
+        if name in models and models[name].entry is not None:
+            raise line.error(f"cannot register a process type as atomic: {name}")
+        if name not in ATOMIC_PRIMITIVES and name not in models:
+            raise line.error(f"unknown atomic type: {name}")
+        if name in registered:
+            raise line.error(f"duplicate atomic type: {name}")
+        registered.add(name)
+    return registered
+
+
+def main_source(path, globals_, main_section, models, template):
     for field in globals_:
         if field.type_name not in models:
             raise field.line.error(f"unknown model: {field.type_name}")
@@ -342,10 +367,10 @@ def main_source(path, models, template):
         f"({json.dumps(f'{slot}:{line.path.name}:{line.number}:')}, "
         f"{json.dumps(f'{slot}: {line.text}  ({line.path.name}:{line.number})', ensure_ascii=False)})"
         for slot in slots.values()
-        for spec in models.values() if spec.entry is None
-        for method in spec.methods
+        for spec in models.values()
+        for method in (spec.methods if spec.entry is None else [spec.entry])
         for line in method.body)
-    body = main_body(blocks[1], processes, slots)
+    body = main_body(main_section, processes, slots)
     main = template.substitute(shared_type=shared[0].type_name, shared_field=shared[0].name,
                                process_type=process_type, global_record=record("Global", members),
                                initializers=initializers, assignments=assignments, slots=" | ".join(slots.values()),
@@ -361,6 +386,7 @@ def translate(source_dir, output_dir, template_dir):
     entry = source_dir / "__verify__.spec"
     if not entry.is_file():
         raise SpecError(f"{entry}: missing entry spec")
+    atomic_lines, globals_, main_section = verification_sections(entry)
     library_specs = Path(__file__).resolve().parents[1] / "sync"
     paths = sorted(source_dir.glob("*.spec"))
     paths += [path for path in sorted(library_specs.glob("*.spec")) if path not in paths]
@@ -372,7 +398,7 @@ def translate(source_dir, output_dir, template_dir):
             raise SpecError(f"{path}: duplicate module name: {name}")
         models[name] = model(path, name)
     # A spec's declared type spelling is authoritative, e.g. spinlock.spec -> SpinLock.
-    requested = {field.type_name for field in fields(sections(entry)[0])}
+    requested = {field.type_name for field in globals_}
     requested.update(prop.type_name for spec in models.values() for prop in spec.props)
     renamed = {}
     for name, spec in models.items():
@@ -380,13 +406,15 @@ def translate(source_dir, output_dir, template_dir):
         if len(spellings) > 1:
             raise SpecError(f"ambiguous type spelling for {name}: {sorted(spellings)}")
         canonical = next(iter(spellings), name)
-        if not re.fullmatch(r"[A-Z][A-Za-z0-9_]*", canonical) or canonical in TYPES or canonical == "Main":
+        if (not re.fullmatch(r"[A-Z][A-Za-z0-9_]*", canonical)
+                or canonical in TYPES or canonical in ATOMIC_PRIMITIVES or canonical == "Main"):
             raise SpecError(f"invalid or reserved model type: {canonical}")
         if canonical in renamed:
             raise SpecError(f"duplicate model type: {canonical}")
         renamed[canonical] = replace(spec, name=canonical)
     models = renamed
-    needed = {field.type_name for field in fields(sections(entry)[0])}
+    atomic_types = atomic_registry(atomic_lines, models)
+    needed = {field.type_name for field in globals_}
     todo = list(needed)
     while todo:
         name = todo.pop()
@@ -398,12 +426,12 @@ def translate(source_dir, output_dir, template_dir):
                 todo.append(prop.type_name)
     models = {name: spec for name, spec in models.items() if name in needed}
     template = Template((template_dir / "Main.hs.in").read_text(encoding="utf-8"))
-    main, shared, process = main_source(entry, models, template)
+    main, shared, process = main_source(entry, globals_, main_section, models, template)
     points = {line: number for number, line in enumerate(
         (line for spec in models.values() for method in [*spec.methods, *([spec.entry] if spec.entry else [])] for line in method.body
          if re.fullmatch(r"IF\s+(.+):", line.text) or re.search(r"\.swap_until\s*\(", line.text)), 1)}
     outputs = {name: process_source(spec, shared, models) if spec.entry is not None else object_source(
-                   spec, models, points, process if name == shared.type_name else None, shared)
+                   spec, models, points, process if name == shared.type_name else None, shared, atomic_types)
                for name, spec in models.items()}
     outputs["Main"] = main
     output_dir.mkdir(parents=True, exist_ok=True)

@@ -49,10 +49,11 @@ def signature(section):
 
 
 class Compiler:
-    def __init__(self, root, models, points, parse_body, conditional, process=None, shared_name=None):
+    def __init__(self, root, models, points, parse_body, conditional, process=None, shared_name=None, atomic_types=()):
         self.root, self.models, self.points = root, models, points
         self.parse_body, self.conditional = parse_body, conditional
         self.process, self.shared_name = process, shared_name
+        self.atomic_types = atomic_types
         self.code, self.labels, self.methods, self.receivers = [], {}, {}, {}
         self.next_label = 0
         self.collect(root, ())
@@ -265,7 +266,11 @@ class Compiler:
             raise line.error("NEXTHOP target must have the current method's return type")
         arguments = ", ".join(f"({quoted('arg_' + name)}, {local_function(self.pack(token, code))})"
                               for (name, _), (token, code) in zip(method.params, values))
-        instruction = f"{'NextHop' if hop else 'Call'} {label} [{arguments}]"
+        operation = "NextHop" if hop else "Call"
+        if self.receivers[target].name in self.atomic_types:
+            trace = quoted(f"{line.path.name}:{line.number}:atomic-{name}")
+            operation = f"Atomic{operation} {trace}"
+        instruction = f"{operation} {label} [{arguments}]"
         if not hop:
             instruction += f" (Just {quoted(destination)})" if destination else " Nothing"
         self.emit(instruction)

@@ -19,7 +19,7 @@ data Notification = Quiet | Broadcast deriving (Eq, Show)
 
 data Value = VInt IntToken | VString StringToken | VBool BoolToken | VID ID | VUnit
 
-data Hop = Hop Int [(String, Value)]
+data Hop = Hop (Maybe String) Int [(String, Value)]
 
 data Frame = Frame
     { locals :: [(String, Value)]
@@ -42,8 +42,10 @@ data Step shared
     | SharedControl String Int (shared -> Frame -> (shared, Frame, Effect))
     | Branch Int (Frame -> Predicate) Int Int
     | Call Int [(String, Frame -> Value)] (Maybe String)
+    | AtomicCall String Int [(String, Frame -> Value)] (Maybe String)
     | Return (Frame -> Value)
     | NextHop Int [(String, Frame -> Value)]
+    | AtomicNextHop String Int [(String, Frame -> Value)]
     | Goto Int
 
 data Progress shared
@@ -101,6 +103,15 @@ advance limit otherSteps program machine = case cursor machine of
     tick pc stack = machine
         {cursor = At pc, frames = stack, instructionsRun = instructionsRun machine + 1}
     arguments frame = map (\(name, value) -> (name, value frame))
+    atomic label target values resume = pure $ Suspended label machine $ \shared -> do
+        let entered = (start target values) {instructionsRun = instructionsRun machine + 1}
+        (updated, final, notification) <- drain limit otherSteps program shared entered
+        let resumed = resume (returnedValue final)
+        pure (updated, resumed {instructionsRun = instructionsRun final}, notification)
+    resumeCaller target destination caller rest value =
+        tick target (maybe caller (\name -> bind name value caller) destination : rest)
+    finish value = machine {cursor = Done, frames = [], instructionsRun = instructionsRun machine + 1,
+                            result = Just value}
     execute pc frame callers = case instruction pc of
         Local update -> continue (tick (pc + 1) (update frame : callers))
         Shared label access -> pure $ Suspended label machine $ \shared ->
@@ -122,31 +133,48 @@ advance limit otherSteps program machine = case cursor machine of
         Call target values destination ->
             let callee = Frame (arguments frame values) (Just (pc + 1, destination)) Nothing
             in continue (tick target (callee : frame : callers))
+        AtomicCall label target values destination ->
+            atomic label target (arguments frame values) (resumeCaller (pc + 1) destination frame callers)
         NextHop target values ->
-            let updated = frame {nextHop = Just (Hop target (arguments frame values))}
+            let updated = frame {nextHop = Just (Hop Nothing target (arguments frame values))}
+            in continue (tick (pc + 1) (updated : callers))
+        AtomicNextHop label target values ->
+            let updated = frame {nextHop = Just (Hop (Just label) target (arguments frame values))}
             in continue (tick (pc + 1) (updated : callers))
         Goto target -> continue (tick target (frame : callers))
         Return value -> case nextHop frame of
-            Just (Hop target values) ->
+            Just (Hop Nothing target values) ->
                 -- Consume the override only on normal return; reuse this call level.
                 continue (tick target (Frame values (returnTo frame) Nothing : callers))
+            Just (Hop (Just label) target values) -> case (returnTo frame, callers) of
+                (Just (address, destination), caller : rest) ->
+                    atomic label target values (resumeCaller address destination caller rest)
+                (Nothing, []) -> atomic label target values finish
+                _ -> error "Invalid return frame"
             Nothing -> case (returnTo frame, callers) of
                 (Just (target, destination), caller : rest) ->
-                    let updated = maybe caller (\name -> bind name (value frame) caller) destination
-                    in continue (tick target (updated : rest))
-                (Nothing, []) -> pure (Completed (machine
-                    {cursor = Done, frames = [], instructionsRun = instructionsRun machine + 1,
-                     result = Just (value frame)}))
+                    continue (resumeCaller target destination caller rest (value frame))
+                (Nothing, []) -> pure (Completed (finish (value frame)))
                 _ -> error "Invalid return frame"
+
+returnedValue :: Machine -> Value
+returnedValue final = case result final of
+    Just value -> value
+    Nothing -> error "Completed method has no result"
 
 runProgram :: Int -> [Step shared] -> shared -> Machine -> Paths (shared, Value)
 runProgram limit program shared machine = do
-    progress <- advance limit 0 program machine
-    case progress of
-        Completed final -> case result final of
-            Just value -> pure (shared, value)
-            Nothing -> error "Completed method has no result"
-        Blocked _ -> stopWaiting
-        Suspended _ _ access -> do
-            (updated, rest, notification) <- access shared
-            runProgram limit program updated (if notification == Broadcast then wake rest else rest)
+    (updated, final, _) <- drain limit 0 program shared machine
+    pure (updated, returnedValue final)
+
+drain :: Int -> Int -> [Step shared] -> shared -> Machine -> Paths (shared, Machine, Notification)
+drain limit otherSteps program = run Quiet
+  where
+    run pending shared machine = do
+        progress <- advance limit otherSteps program machine
+        case progress of
+            Completed final -> pure (shared, final, pending)
+            Blocked _ -> stopWaiting
+            Suspended _ _ access -> do
+                (updated, rest, notification) <- access shared
+                run (if notification == Broadcast then Broadcast else pending) updated rest

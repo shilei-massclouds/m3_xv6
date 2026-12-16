@@ -1,3 +1,7 @@
+atomic:
+    IntToken.*
+    StringToken.*
+    AtomicBool.*
 
 globals:
     file: File = newFile()
