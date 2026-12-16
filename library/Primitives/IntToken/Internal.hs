@@ -88,6 +88,7 @@ data ProofResult
     | Unreachable
     | InconsistentAssumptions
     | Inconclusive
+    | StepLimitReached Int
     deriving (Eq, Show)
 
 newtype Proof result = Proof (StateT ProofState SBV.Symbolic result)
@@ -102,7 +103,14 @@ data ProofState = ProofState
     , proofNextID :: !Integer
     }
 
-data Obligation = Obligation [(String, SBV.SInteger)] SBV.SBool SBV.SBool Predicate (Maybe String)
+data Obligation
+    = Obligation [(String, SBV.SInteger)] SBV.SBool SBV.SBool Predicate (Maybe String)
+    | LimitObligation SBV.SBool SBV.SBool String Int
+
+recordStepLimit :: String -> Int -> Proof ()
+recordStepLimit label limit = Proof $ modify' $ \state -> state
+    {proofObligations = LimitObligation (proofPremises state) (proofPath state) label limit
+        : proofObligations state}
 
 newID :: Proof ID
 newID = Proof $ State.state $ \proofState ->
@@ -169,9 +177,17 @@ checkLabeledProof (Proof program) = SBV.runSMTWith SBV.z3 $ do
     ((), state) <- runStateT program (ProofState [] (SBV.literal True) (SBV.literal True) [] Nothing 0)
     SMT.query $ catMaybes <$> traverse checkLabeled (reverse (proofObligations state))
   where
-    checkLabeled obligation@(Obligation _ _ _ _ label) = fmap ((,) label) <$> checkObligation obligation
+    checkLabeled obligation = fmap ((,) (label obligation)) <$> checkObligation obligation
+    label (Obligation _ _ _ _ name) = name
+    label (LimitObligation _ _ name _) = Just name
 
 checkObligation :: Obligation -> SMT.Query (Maybe ProofResult)
+checkObligation (LimitObligation premises path _ limit) = do
+    status <- SMT.checkSatAssuming [premises, path]
+    pure $ case status of
+        SMT.Unsat -> Nothing
+        SMT.Sat -> Just (StepLimitReached limit)
+        _ -> Just Inconclusive
 checkObligation (Obligation inputs premises path (Predicate conclusion guard) _) = do
     premiseStatus <- SMT.checkSatAssuming [premises]
     case premiseStatus of

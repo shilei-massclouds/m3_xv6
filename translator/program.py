@@ -1,0 +1,320 @@
+"""Compile spec methods to immutable instructions and explicit call frames."""
+
+import json
+import re
+from dataclasses import dataclass
+
+from syntax import Expr, IDENTIFIER, SpecError, expression
+
+
+TYPES = {"Int": "IntToken", "String": "Strings.StringToken", "Bool": "Atomic.BoolToken",
+         "AtomicBool": "Atomic.AtomicBool", "ID": "ID", "Unit": "()"}
+VALUES = {"Int": ("VInt", "asInt"), "String": ("VString", "asString"),
+          "Bool": ("VBool", "asBool"), "ID": ("VID", "asID"), "Unit": ("VUnit", None)}
+
+
+def quoted(text):
+    return json.dumps(text, ensure_ascii=False)
+
+
+def local_function(code):
+    argument = "frame" if re.search(r"\bframe\b", code) else "_"
+    return f"\\{argument} -> {code}"
+
+
+@dataclass
+class Method:
+    name: str
+    params: list
+    result: str
+    section: object
+
+
+def signature(section):
+    match = re.fullmatch(rf"([a-z][A-Za-z0-9_]*)\((.*)\)(?:\s*->\s*({IDENTIFIER}))?:", section.header.text)
+    if not match:
+        raise section.header.error("invalid method signature")
+    name, parameters, result = match.groups()
+    params = []
+    names = {"self"}
+    for parameter in parameters.split(",") if parameters.strip() else []:
+        match = re.fullmatch(rf"\s*([a-z][A-Za-z0-9_]*)\s*:\s*({IDENTIFIER})\s*", parameter)
+        if not match or match[1] in names or match[2] not in VALUES:
+            raise section.header.error(f"invalid parameter: {parameter}")
+        names.add(match[1])
+        params.append((match[1], match[2]))
+    if result and result not in VALUES:
+        raise section.header.error(f"unsupported return type: {result}")
+    return Method(name, params, result or "Unit", section)
+
+
+class Compiler:
+    def __init__(self, root, models, points, parse_body, conditional, process=None, shared_name=None):
+        self.root, self.models, self.points = root, models, points
+        self.parse_body, self.conditional = parse_body, conditional
+        self.process, self.shared_name = process, shared_name
+        self.code, self.labels, self.methods, self.receivers = [], {}, {}, {}
+        self.next_label = 0
+        self.collect(root, ())
+
+    def collect(self, model, path):
+        self.receivers[path] = model
+        for section in model.methods:
+            method = signature(section)
+            key = (path, method.name)
+            if key in self.methods:
+                raise section.header.error(f"duplicate method: {method.name}")
+            self.methods[key] = (method, self.label())
+        for prop in model.props:
+            if prop.type_name in self.models:
+                child = self.models[prop.type_name]
+                if child.entry is not None:
+                    raise prop.line.error("processes cannot be object properties")
+                if any(self.receivers[path[:index]].name == child.name for index in range(len(path) + 1)):
+                    raise prop.line.error("recursive object properties are not supported")
+                self.collect(child, (*path, prop.name))
+            elif prop.type_name not in TYPES or prop.type_name in {"Unit", "ID"}:
+                raise prop.line.error(f"unsupported property type: {prop.type_name}")
+
+    def label(self):
+        self.next_label += 1
+        return f"@{self.next_label}@"
+
+    def mark(self, label):
+        self.labels[label] = len(self.code)
+
+    def emit(self, instruction):
+        self.code.append(instruction)
+
+    def build(self):
+        if self.process:
+            env = {f"self.{prop.name}": (prop.type_name, f"prop_{prop.name}") for prop in self.process.props}
+            if self.block(self.parse_body(self.process.entry), env, None, "Unit"):
+                self.emit("Return (\\_ -> VUnit)")
+        for (path, _), (method, label) in self.methods.items():
+            self.mark(label)
+            env = {name: (kind, f"arg_{name}") for name, kind in method.params}
+            if self.block(self.parse_body(method.section), env, path, method.result):
+                if method.result != "Unit":
+                    raise method.section.header.error("every method path must RETURN a value")
+                self.emit("Return (\\_ -> VUnit)")
+        code = [re.sub(r"@\d+@", lambda match: str(self.labels[match[0]]), step) for step in self.code]
+        return "[ " + "\n    , ".join(code) + "\n    ]"
+
+    def object_path(self, expr, receiver, line):
+        if expr == Expr("name", "self") and receiver is not None:
+            return receiver
+        if (expr == Expr("field", self.shared_name, (Expr("name", "global"),))
+                and receiver is None and self.shared_name):
+            return ()
+        if expr.kind == "field":
+            parent = self.object_path(expr.children[0], receiver, line)
+            model = self.receivers.get(parent)
+            if model and (expr.value == "id" or any(prop.name == expr.value for prop in model.props)):
+                return (*parent, expr.value)
+        raise line.error("expected a field or method on the shared receiver")
+
+    def field_type(self, path, line):
+        parent = self.receivers.get(path[:-1])
+        if parent:
+            if path[-1] == "id":
+                return "ID"
+            for prop in parent.props:
+                if prop.name == path[-1]:
+                    return prop.type_name
+        raise line.error(f"unknown property: {'.'.join(path)}")
+
+    def access(self, path):
+        return "shared" + "".join(f".{part}" for part in path)
+
+    def update(self, path, value):
+        def replace(parent, remaining):
+            field, *rest = remaining
+            nested = replace((*parent, field), rest) if rest else value
+            model = self.receivers[parent]
+            label = field if model.name == self.root.name else f"{model.name}.{field}"
+            return f"({self.access(parent)} {{{label} = {nested}}})"
+        return replace((), list(path))
+
+    def value(self, expr, env, receiver, line, reads):
+        def sub(term):
+            return self.value(term, env, receiver, line, reads)
+
+        def expect(actual, expected):
+            if actual != expected:
+                raise line.error(f"expected {expected}, got {actual}")
+
+        kind, value, terms = expr.kind, expr.value, expr.children
+        if kind == "integer":
+            return "Int", value
+        if kind == "name":
+            if value in {"True", "False"}:
+                return "Bool", f"(Atomic.boolean {value})"
+            if value in env:
+                token, key = env[value]
+                return token, f"({VALUES[token][1]} (get {quoted(key)} frame))"
+            raise line.error(f"unknown local: {value}")
+        if kind == "field":
+            key = f"self.{value}"
+            if terms == (Expr("name", "self"),) and key in env:
+                token, name = env[key]
+                return token, f"({VALUES[token][1]} (get {quoted(name)} frame))"
+            if value == "len":
+                token, code = sub(terms[0])
+                expect(token, "String")
+                return "Int", f"({code}.len)"
+            path = self.object_path(expr, receiver, line)
+            token = self.field_type(path, line)
+            if token not in VALUES or token == "Unit":
+                raise line.error("read primitive fields into locals; objects remain shared receivers")
+            reads.append(path)
+            return token, self.access(path)
+        if kind == "negate":
+            token, code = sub(terms[0])
+            expect(token, "Int")
+            return token, f"(negate {code})"
+        if kind == "binary":
+            left_type, left = sub(terms[0])
+            right_type, right = sub(terms[1])
+            expect(right_type, left_type)
+            if value in {"==", "!=", "/=", "<", "<=", ">", ">="}:
+                if value in {"<", "<=", ">", ">="}:
+                    expect(left_type, "Int")
+                operator = "/=" if value == "!=" else value
+                return "Bool", f"(Atomic.fromPredicate ({left} {operator} {right}))"
+            if value in {"&&", "||"}:
+                expect(left_type, "Bool")
+                return "Bool", f"(Atomic.fromPredicate (Atomic.asPredicate {left} .{value}. Atomic.asPredicate {right}))"
+            expect(left_type, "String" if value == "++" else "Int")
+            return left_type, f"({left} {'Strings.++' if value == '++' else value} {right})"
+        if kind == "slice":
+            token, source = sub(terms[0])
+            expect(token, "String")
+            bounds = [sub(term) for term in terms[1:]]
+            for token, _ in bounds:
+                expect(token, "Int")
+            function = "slice" if len(bounds) == 2 else "sliceFrom"
+            return "String", f"(Strings.{function} {' '.join(code for _, code in bounds)} {source})"
+        raise line.error("calls must be a separate statement or the complete right side of let")
+
+    def expression(self, expr, env, receiver, line, allow_read=False):
+        reads = []
+        token, code = self.value(expr, env, receiver, line, reads)
+        if len(reads) > int(allow_read):
+            raise line.error("read each shared field into a local on a separate line")
+        return token, code, reads
+
+    def pack(self, token, code):
+        return "VUnit" if token == "Unit" else f"({VALUES[token][0]} {code})"
+
+    def shared(self, line, operation, body):
+        self.emit(f"Shared {quoted(f'{line.path.name}:{line.number}:{operation}')} (\\shared frame -> {body})")
+
+    def call(self, expr, env, receiver, line, destination=None, hop=False, result_type=None):
+        if expr.kind != "call":
+            raise line.error("expected a method call")
+        callee, *args = expr.children
+        if callee.kind == "name" and receiver is not None:
+            target, name = receiver, callee.value
+        elif callee.kind == "field":
+            target = self.object_path(callee.children[0], receiver, line)
+            name = callee.value
+        else:
+            raise line.error("expected a method on the receiver")
+        values = [self.expression(arg, env, receiver, line)[:2] for arg in args]
+        if target and target not in self.receivers and self.field_type(target, line) == "AtomicBool":
+            if hop or name not in {"swap", "store"} or [token for token, _ in values] != ["Bool"]:
+                raise line.error("AtomicBool supports swap(Bool) and store(Bool)")
+            token = "Bool" if name == "swap" else "Unit"
+            if destination and token == "Unit":
+                raise line.error("store does not return a value")
+            flag = self.access(target)
+            code = values[0][1]
+            if name == "swap":
+                updated = self.update(target, "updatedFlag")
+                frame = f"bind {quoted(destination)} (VBool previous) frame" if destination else "frame"
+                body = f"let (updatedFlag, previous) = Atomic.swap {flag} {code} in ({updated}, {frame})"
+            else:
+                body = f"({self.update(target, f'(Atomic.store {flag} {code})')}, frame)"
+            self.shared(line, name, body)
+            return token
+        if (target, name) not in self.methods:
+            raise line.error(f"unknown method: {'.'.join((*target, name))}")
+        method, label = self.methods[target, name]
+        if [token for token, _ in values] != [token for _, token in method.params]:
+            raise line.error(f"arguments do not match {name}({', '.join(token for _, token in method.params)})")
+        if destination and method.result == "Unit":
+            raise line.error("a void method does not return a value")
+        if hop and method.result != result_type:
+            raise line.error("NEXTHOP target must have the current method's return type")
+        arguments = ", ".join(f"({quoted('arg_' + name)}, {local_function(self.pack(token, code))})"
+                              for (name, _), (token, code) in zip(method.params, values))
+        instruction = f"{'NextHop' if hop else 'Call'} {label} [{arguments}]"
+        if not hop:
+            instruction += f" (Just {quoted(destination)})" if destination else " Nothing"
+        self.emit(instruction)
+        return method.result
+
+    def block(self, statements, inherited, receiver, result_type):
+        env = inherited.copy()
+        falls = True
+        for statement in statements:
+            line = statement.line if isinstance(statement, self.conditional) else statement
+            if not falls:
+                raise line.error("unreachable statement after RETURN")
+            if isinstance(statement, self.conditional):
+                token, code, _ = self.expression(statement.condition, env, receiver, line)
+                if token != "Bool":
+                    raise line.error("IF requires a Bool condition")
+                yes, no, end = self.label(), self.label(), self.label()
+                self.emit(f"Branch {self.points[line]} ({local_function('Atomic.asPredicate ' + code)}) {yes} {no}")
+                self.mark(yes)
+                yes_falls = self.block(statement.yes, env, receiver, result_type)
+                if yes_falls:
+                    self.emit(f"Goto {end}")
+                self.mark(no)
+                no_falls = self.block(statement.no, env, receiver, result_type)
+                self.mark(end)
+                falls = yes_falls or no_falls
+            elif line.text == "RETURN" or line.text.startswith("RETURN "):
+                source = line.text.removeprefix("RETURN").strip()
+                token, code, reads = self.expression(expression(line, source), env, receiver, line, True) if source else ("Unit", "()", [])
+                if token != result_type:
+                    raise line.error(f"expected RETURN {result_type}, got {token}")
+                if reads:
+                    self.shared(line, "read-" + ".".join(reads[0]), f"(shared, bind \"return\" {self.pack(token, code)} frame)")
+                    code = f"({VALUES[token][1]} (get \"return\" frame))"
+                self.emit(f"Return ({local_function(self.pack(token, code))})")
+                falls = False
+            elif line.text.startswith("NEXTHOP "):
+                self.call(expression(line, line.text[8:]), env, receiver, line, hop=True, result_type=result_type)
+            else:
+                match = re.fullmatch(r"let\s+([a-z][A-Za-z0-9_]*)\s*=\s*(.+)", line.text)
+                assignment = re.fullmatch(r"(self(?:\.[a-z][A-Za-z0-9_]*)+)\s*=\s*(.+)", line.text)
+                if match:
+                    name, rhs = match.groups()
+                    if name == "self":
+                        raise line.error("self is reserved")
+                    key = f"local_{line.path.stem}_{line.number}_{name}"
+                    expr = expression(line, rhs)
+                    if expr.kind == "call":
+                        token = self.call(expr, env, receiver, line, key)
+                    else:
+                        token, code, reads = self.expression(expr, env, receiver, line, True)
+                        binding = f"bind {quoted(key)} {self.pack(token, code)} frame"
+                        if reads:
+                            self.shared(line, "read-" + ".".join(reads[0]), f"(shared, {binding})")
+                        else:
+                            self.emit(f"Local (\\frame -> {binding})")
+                    env[name] = (token, key)
+                elif assignment:
+                    lhs, rhs = assignment.groups()
+                    path = self.object_path(expression(line, lhs), receiver, line)
+                    expected = self.field_type(path, line)
+                    token, code, _ = self.expression(expression(line, rhs), env, receiver, line)
+                    if expected != token or token == "ID":
+                        raise line.error(f"expected writable {expected} field")
+                    self.shared(line, "write-" + ".".join(path), f"({self.update(path, code)}, frame)")
+                else:
+                    self.call(expression(line), env, receiver, line)
+        return falls

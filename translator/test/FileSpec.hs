@@ -69,22 +69,27 @@ checkWhen condition paths verify =
 
 interleavings :: IO ()
 interleavings = do
-    (setup, paths) <- checkTraces Nothing Generated.verification
-    let proved = [() | (_, [Proved]) <- paths]
-        refuted = [() | (_, [Refuted _]) <- paths]
-        accesses slot = map ((slot ++ ":file.spec:") ++) ["9:read-content", "10:read-offset", "12:write-content", "13:write-offset"]
+    let accesses slot =
+            map ((slot ++ ":") ++) ["file.spec:10:read-content", "file.spec:11:read-offset", "spinlock.spec:6:swap"]
+            ++ ["P2B2"]
+            ++ map ((slot ++ ":") ++) ["file.spec:14:write-content", "file.spec:15:write-offset", "spinlock.spec:11:store"]
         first = accesses "Proc0"
         second = accesses "Proc1"
         bothNonempty = ["P1B2", "P1B2"]
         lostUpdate = bothNonempty ++ take 2 first ++ take 2 second ++ drop 2 first ++ drop 2 second
-    case (length paths, length proved, length refuted) of
-        (73, 7, 66) | all (Prelude.== Proved) setup -> pure ()
-        counts -> fail ("Unexpected File interleaving results: " ++ show counts)
-    case (lookup (unwords (bothNonempty ++ first ++ second)) paths,
-          lookup (unwords (bothNonempty ++ second ++ first)) paths) of
-        (Just [Proved], Just [Proved]) -> pure ()
-        _ -> fail "Both serial orders must prove the postcondition."
-    replayed <- checkTraces (Just lostUpdate) Generated.verification
-    case replayed of
-        (_, [(trace, [Refuted _])]) | trace Prelude.== unwords lostUpdate -> pure ()
-        _ -> fail ("Expected to replay exactly one lost-update counterexample: " ++ show replayed)
+    mapM_ (checkReplay True) [bothNonempty ++ first ++ second, bothNonempty ++ second ++ first]
+    checkReplay False lostUpdate
+    -- The waiter can spin between the holder's two writes inside the critical section.
+    let spinning = bothNonempty ++ take 2 first ++ take 2 second ++ take 3 (drop 2 first)
+            ++ ["Proc1:spinlock.spec:6:swap", "P2B1"] ++ drop 5 first ++ drop 2 second
+    checkReplay False spinning
+  where
+    checkReplay expected decisions = do
+        (setup, paths) <- checkTraces (Just decisions) (Generated.verificationWithLimit 48)
+        case paths of
+            [(trace, [result])] | trace Prelude.== unwords decisions, all (Prelude.== Proved) setup ->
+                case (expected, result) of
+                    (True, Proved) -> pure ()
+                    (False, Refuted _) -> pure ()
+                    _ -> fail ("Unexpected replay result: " ++ show result)
+            _ -> fail ("Expected exactly the selected path: " ++ show (setup, paths))

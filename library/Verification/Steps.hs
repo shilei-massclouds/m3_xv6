@@ -1,43 +1,128 @@
 module Verification.Steps
-    ( Steps, Progress(..), nextStep, readShared, writeShared, branchStep, runSteps
+    ( Cursor(..), Value(..), Frame(..), Machine(..), Step(..), Progress(..)
+    , defaultMaxSteps, start, bind, get, asInt, asString, asBool, asID
+    , advance, runProgram
     ) where
 
-import Primitives.IntToken (Predicate)
-import Verification.Paths (Paths, branch)
+import Primitives.AtomicBool (BoolToken)
+import Primitives.ID (ID)
+import Primitives.IntToken (IntToken, Predicate)
+import Primitives.StringToken (StringToken)
+import Verification.Paths (Paths, branch, stopAtLimit)
 
-newtype Steps shared result = Steps {nextStep :: Paths (Progress shared result)}
+data Cursor = At Int | Done deriving (Eq, Show)
 
-data Progress shared result
-    = Returned result
-    | SharedAccess String (shared -> (shared, Steps shared result))
+data Value = VInt IntToken | VString StringToken | VBool BoolToken | VID ID | VUnit
 
-instance Functor (Steps shared) where
-    fmap transform steps = steps >>= pure . transform
+data Hop = Hop Int [(String, Value)]
 
-instance Applicative (Steps shared) where
-    pure = Steps . pure . Returned
-    functions <*> values = functions >>= (`fmap` values)
+data Frame = Frame
+    { locals :: [(String, Value)]
+    , returnTo :: Maybe (Int, Maybe String)
+    , nextHop :: Maybe Hop
+    }
 
-instance Monad (Steps shared) where
-    steps >>= continue = Steps $ do
-        progress <- nextStep steps
-        case progress of
-            Returned result -> nextStep (continue result)
-            SharedAccess label access -> pure $ SharedAccess label $ \shared ->
-                let (updated, rest) = access shared in (updated, rest >>= continue)
+data Machine = Machine
+    { cursor :: Cursor
+    , frames :: [Frame]
+    , instructionsRun :: !Int
+    , result :: Maybe Value
+    }
 
-readShared :: String -> (shared -> value) -> Steps shared value
-readShared label get = Steps $ pure $ SharedAccess label $ \shared -> (shared, pure (get shared))
+-- A program is immutable. Each process owns its pc, frames and instruction count.
+data Step shared
+    = Local (Frame -> Frame)
+    | Shared String (shared -> Frame -> (shared, Frame))
+    | Branch Int (Frame -> Predicate) Int Int
+    | Call Int [(String, Frame -> Value)] (Maybe String)
+    | Return (Frame -> Value)
+    | NextHop Int [(String, Frame -> Value)]
+    | Goto Int
 
-writeShared :: String -> (shared -> shared) -> Steps shared ()
-writeShared label update = Steps $ pure $ SharedAccess label $ \shared -> (update shared, pure ())
+data Progress shared
+    = Completed Machine
+    | Suspended String Machine (shared -> (shared, Machine))
 
-branchStep :: Int -> Predicate -> Steps shared result -> Steps shared result -> Steps shared result
-branchStep point condition yes no = Steps (branch point condition (nextStep yes) (nextStep no))
+defaultMaxSteps :: Int
+defaultMaxSteps = 48
 
-runSteps :: shared -> Steps shared result -> Paths (shared, result)
-runSteps shared steps = do
-    progress <- nextStep steps
+start :: Int -> [(String, Value)] -> Machine
+start address bindings = Machine (At address) [Frame bindings Nothing Nothing] 0 Nothing
+
+bind :: String -> Value -> Frame -> Frame
+bind name value frame = frame {locals = (name, value) : filter ((/= name) . fst) (locals frame)}
+
+get :: String -> Frame -> Value
+get name frame = maybe (error ("Missing local: " ++ name)) id (lookup name (locals frame))
+
+asInt :: Value -> IntToken
+asInt (VInt value) = value
+asInt _ = error "Expected Int"
+
+asString :: Value -> StringToken
+asString (VString value) = value
+asString _ = error "Expected String"
+
+asBool :: Value -> BoolToken
+asBool (VBool value) = value
+asBool _ = error "Expected Bool"
+
+asID :: Value -> ID
+asID (VID value) = value
+asID _ = error "Expected ID"
+
+advance :: Int -> Int -> [Step shared] -> Machine -> Paths (Progress shared)
+advance limit otherSteps program machine = case cursor machine of
+    Done -> pure (Completed machine)
+    At pc
+        | instructionsRun machine + otherSteps >= limit -> stopAtLimit limit
+        | otherwise -> case frames machine of
+            [] -> error "Running pc without a call frame"
+            frame : callers -> execute pc frame callers
+  where
+    instruction pc = case drop pc program of
+        step : _ | pc >= 0 -> step
+        _ -> error ("Invalid pc: " ++ show pc)
+    continue updated = advance limit otherSteps program updated
+    tick pc stack = machine
+        {cursor = At pc, frames = stack, instructionsRun = instructionsRun machine + 1}
+    arguments frame = map (\(name, value) -> (name, value frame))
+    execute pc frame callers = case instruction pc of
+        Local update -> continue (tick (pc + 1) (update frame : callers))
+        Shared label access -> pure $ Suspended label machine $ \shared ->
+            let (updated, nextFrame) = access shared frame
+            in (updated, tick (pc + 1) (nextFrame : callers))
+        Branch point condition yes no ->
+            branch point (condition frame)
+                (continue (tick yes (frame : callers)))
+                (continue (tick no (frame : callers)))
+        Call target values destination ->
+            let callee = Frame (arguments frame values) (Just (pc + 1, destination)) Nothing
+            in continue (tick target (callee : frame : callers))
+        NextHop target values ->
+            let updated = frame {nextHop = Just (Hop target (arguments frame values))}
+            in continue (tick (pc + 1) (updated : callers))
+        Goto target -> continue (tick target (frame : callers))
+        Return value -> case nextHop frame of
+            Just (Hop target values) ->
+                -- Consume the override only on normal return; reuse this call level.
+                continue (tick target (Frame values (returnTo frame) Nothing : callers))
+            Nothing -> case (returnTo frame, callers) of
+                (Just (target, destination), caller : rest) ->
+                    let updated = maybe caller (\name -> bind name (value frame) caller) destination
+                    in continue (tick target (updated : rest))
+                (Nothing, []) -> pure (Completed (machine
+                    {cursor = Done, frames = [], instructionsRun = instructionsRun machine + 1,
+                     result = Just (value frame)}))
+                _ -> error "Invalid return frame"
+
+runProgram :: Int -> [Step shared] -> shared -> Machine -> Paths (shared, Value)
+runProgram limit program shared machine = do
+    progress <- advance limit 0 program machine
     case progress of
-        Returned result -> pure (shared, result)
-        SharedAccess _ access -> let (updated, rest) = access shared in runSteps updated rest
+        Completed final -> case result final of
+            Just value -> pure (shared, value)
+            Nothing -> error "Completed method has no result"
+        Suspended _ _ access ->
+            let (updated, rest) = access shared
+            in runProgram limit program updated rest

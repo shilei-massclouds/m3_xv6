@@ -1,10 +1,12 @@
 import qualified Primitives.IDSpec as IDSpec
+import qualified Primitives.AtomicBoolSpec as AtomicBoolSpec
 import qualified Primitives.IntTokenScenarios as IntTokenScenarios
 import qualified Primitives.IntTokenSpec as IntTokenSpec
 import qualified Primitives.StringTokenScenarios as StringTokenScenarios
 import qualified Primitives.StringTokenSpec as StringTokenSpec
 import System.Environment (getArgs)
 import System.Exit (die)
+import qualified Verification.StepsSpec as StepsSpec
 
 main :: IO ()
 main = do
@@ -20,6 +22,8 @@ main = do
 testObjects :: [(String, [(String, IO ())])]
 testObjects =
     [ ("ID", IDSpec.testCases)
+    , ("AtomicBool", AtomicBoolSpec.testCases)
+    , ("Steps", StepsSpec.testCases)
     , ("IntToken", IntTokenSpec.testCases ++ IntTokenScenarios.testCases)
     , ("StringToken", StringTokenSpec.testCases ++ StringTokenScenarios.testCases)
     ]

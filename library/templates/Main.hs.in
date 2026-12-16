@@ -10,15 +10,17 @@ import Data.List (isPrefixOf)
 import ${shared_type} (${shared_type}(..), new${shared_type})
 import Primitives.ID (ID, newID)
 import Primitives.IntToken
+import qualified Primitives.AtomicBool as Atomic
 import qualified Primitives.StringToken as Strings
-import ${process_type} (Cursor(..), CursorUpdate(..), Local(..), ${process_type}(..), lookupStep, new${process_type})
+import ${process_type} (${local_import}${process_type}(..), new${process_type})
 import System.Directory (createDirectoryIfMissing)
 import System.Environment (getArgs)
 import System.Exit (die, exitFailure)
 import System.IO (hClose, hPutStr, openTempFile)
 import System.IO.Error (tryIOError)
-import Verification.Paths (Paths, checkTraces, chooseStep, onPath)
-import Verification.Steps (Progress(..), Steps, nextStep)
+import Text.Read (readMaybe)
+import Verification.Paths (Paths, checkTraces, chooseStep, onPath, stopAtLimit)
+import qualified Verification.Steps as VM
 
 ${global_record}
 
@@ -36,72 +38,57 @@ ${get_slots}
 setProc :: ProcSlot -> ${process_type} -> Global -> Global
 ${set_slots}
 
-type Thread = Steps ${shared_type} ((), Local, CursorUpdate)
+data Pending = Pending ProcSlot String (${shared_type} -> (${shared_type}, VM.Machine))
 
-data Pending = Pending ProcSlot String (${shared_type} -> (${shared_type}, Thread))
+allSlots :: [ProcSlot]
+allSlots = ${all_slots}
 
-runStep :: ProcSlot -> Global -> Maybe Thread
-runStep slot global =
-    case current.cursor of
-        Done -> Nothing
-        At position -> case lookupStep position current of
-            Nothing -> error (show slot ++ ": no step at cursor " ++ show position)
-            Just step -> Just (step (current.args, current.props))
-  where
-    current = getProc slot global
+executedSteps :: Global -> Int
+executedSteps global = sum [VM.instructionsRun (getProc slot global).machine | slot <- allSlots]
 
-updateCursor :: ProcSlot -> CursorUpdate -> Global -> Either String Global
-updateCursor slot cursorUpdate global =
-    case current.cursor of
-        Done -> Right global
-        At position -> case cursorUpdate of
-            Advance -> case lookupStep (position + 1) current of
-                Nothing -> move Done
-                Just _ -> move (At (position + 1))
-            Jump target -> case lookupStep target current of
-                Nothing -> Left (show slot ++ ": invalid jump target " ++ show target)
-                Just _ -> move (At target)
-            Finish -> move Done
-  where
-    current = getProc slot global
-    move next = Right (setProc slot (current {cursor = next}) global)
-
-prepare :: ProcSlot -> Global -> Paths (Global, [Pending])
-prepare slot global = maybe (pure (global, [])) (suspend slot global) (runStep slot global)
-
-suspend :: ProcSlot -> Global -> Thread -> Paths (Global, [Pending])
-suspend slot global thread = do
-    progress <- nextStep thread
+prepare :: Int -> ProcSlot -> Global -> Paths (Global, [Pending])
+prepare maxSteps slot global = do
+    let current = getProc slot global
+        otherSteps = executedSteps global - VM.instructionsRun current.machine
+    progress <- VM.advance maxSteps otherSteps current.steps current.machine
     case progress of
-        SharedAccess label access -> pure (global, [Pending slot label access])
-        Returned (nextArgs, nextProps, instruction) -> do
-            let current = getProc slot global
-                updated = setProc slot (current {args = nextArgs, props = nextProps}) global
-            prepare slot (either error Prelude.id (updateCursor slot instruction updated))
+        VM.Completed nextMachine -> pure (setProc slot (current {machine = nextMachine}) global, [])
+        VM.Suspended label nextMachine access ->
+            pure (setProc slot (current {machine = nextMachine}) global, [Pending slot label access])
 
 schedule :: [ProcSlot] -> Global -> Paths Global
-schedule slots initial = do
+schedule = scheduleWithLimit VM.defaultMaxSteps
+
+scheduleWithLimit :: Int -> [ProcSlot] -> Global -> Paths Global
+scheduleWithLimit maxSteps slots initial = do
     (global, pending) <- prepareAll slots initial
     explore global pending
   where
     prepareAll [] global = pure (global, [])
     prepareAll (slot : rest) global = do
-        (updated, this) <- prepare slot global
+        (updated, this) <- prepare maxSteps slot global
         (ready, others) <- prepareAll rest updated
         pure (ready, this ++ others)
 
     explore global [] = pure global
-    explore global pending = chooseStep (turns [] pending)
+    explore global pending
+        | executedSteps global Prelude.>= maxSteps = stopAtLimit maxSteps
+        | otherwise = chooseStep (turns [] pending)
       where
         turns _ [] = []
         turns earlier (this@(Pending slot label access) : later) =
             (show slot ++ ":" ++ label, do
-                let (updated, rest) = access global.${shared_field}
-                (ready, next) <- suspend slot (global {${shared_field} = updated}) rest
+                let (updated, nextMachine) = access global.${shared_field}
+                    current = getProc slot global
+                    afterAccess = setProc slot (current {machine = nextMachine}) (global {${shared_field} = updated})
+                (ready, next) <- prepare maxSteps slot afterAccess
                 explore ready (earlier ++ next ++ later)) : turns (earlier ++ [this]) later
 
 verification :: Paths [Predicate]
-verification = do
+verification = verificationWithLimit VM.defaultMaxSteps
+
+verificationWithLimit :: Int -> Paths [Predicate]
+verificationWithLimit maxSteps = do
 ${body}
 
 traceStatements :: [(String, String)]
@@ -125,23 +112,25 @@ saveReplay trace = do
     hClose handle
     pure path
 
-verify :: Maybe [String] -> IO Bool
-verify replay = do
-    (setup, paths) <- checkTraces replay verification
+verify :: Int -> Maybe [String] -> IO Bool
+verify maxSteps replay = do
+    (setup, paths) <- checkTraces replay (verificationWithLimit maxSteps)
     let passed = length [() | (_, results) <- paths, all (Prelude.== Proved) results]
         failed = [(trace, model) | (trace, results) <- paths,
                                   model : _ <- [[counterexample | Refuted counterexample <- results]]]
-        inconclusive = length paths - passed - length failed
+        incomplete = length [() | (_, results) <- paths, StepLimitReached _ <- results]
+        inconclusive = length paths - passed - length failed - incomplete
         setupFailures = filter (Prelude./= Proved) setup
     putStrLn ("Paths: " ++ show (length paths) ++ " checked, " ++ show passed ++ " proved, "
-        ++ show (length failed) ++ " refuted, " ++ show inconclusive ++ " inconclusive.")
+        ++ show (length failed) ++ " refuted, " ++ show incomplete ++ " incomplete, "
+        ++ show inconclusive ++ " inconclusive (step limit " ++ show maxSteps ++ ").")
     case failed of
         (trace, model) : _ -> do
             putStrLn "Counterexample interleaving (shared accesses):"
             mapM_ (putStrLn . ("  " ++)) (formatTrace trace)
             putStrLn ("Counterexample inputs (solver model): " ++ show model)
             path <- saveReplay trace
-            putStrLn ("Replay: make run REPLAY_FILE='" ++ path ++ "'")
+            putStrLn ("Replay: make run MAX_STEPS=" ++ show maxSteps ++ " REPLAY_FILE='" ++ path ++ "'")
         [] -> pure ()
     unless (null setupFailures) (putStrLn ("Setup or IF guard checks failed: " ++ show setupFailures))
     pure (not (null paths) && null setupFailures && passed Prelude.== length paths)
@@ -149,14 +138,18 @@ verify replay = do
 main :: IO ()
 main = do
     arguments <- getArgs
-    replay <- case arguments of
-        [] -> pure Nothing
-        ["--replay", trace] -> pure (Just (words trace))
-        ["--replay-file", path] -> do
+    (maxSteps, replay) <- options VM.defaultMaxSteps Nothing arguments
+    proved <- verify maxSteps replay
+    unless proved exitFailure
+  where
+    options limit replay [] = pure (limit, replay)
+    options _ replay ("--max-steps" : boundText : rest) = case readMaybe boundText of
+        Just limit | limit Prelude.> 0 -> options limit replay rest
+        _ -> die "--max-steps must be a positive integer"
+    options limit Nothing ("--replay" : trace : rest) = options limit (Just (words trace)) rest
+    options limit Nothing ("--replay-file" : path : rest) = do
             result <- tryIOError (readFile path)
             case result of
                 Left err -> die ("Cannot read replay file: " ++ show err)
-                Right trace -> pure (Just (words trace))
-        _ -> die "usage: int-token-proof [--replay-file FILE | --replay 'DECISION ...']"
-    proved <- verify replay
-    unless proved exitFailure
+                Right trace -> options limit (Just (words trace)) rest
+    options _ _ _ = die "usage: int-token-proof [--max-steps N] [--replay-file FILE | --replay 'DECISION ...']"

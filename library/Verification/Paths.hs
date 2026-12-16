@@ -1,7 +1,7 @@
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 
 module Verification.Paths
-    ( Paths, Choice, branch, chooseStep, forPaths, forSelectedPath, onPath, checkTraces
+    ( Paths, Choice, branch, chooseStep, forPaths, forSelectedPath, onPath, checkTraces, stopAtLimit
     ) where
 
 import Control.Monad.Trans.Cont (ContT(..))
@@ -10,7 +10,7 @@ import Control.Monad.Trans.State.Strict (StateT(..))
 import Data.List (groupBy)
 import qualified Data.SBV as SBV
 import Primitives.IntToken.Internal
-    (Predicate(..), Proof, ProofResult, checkLabeledProof, ensure, underPath, withProofLabel)
+    (Predicate(..), Proof, ProofResult, checkLabeledProof, ensure, underPath, withProofLabel, recordStepLimit)
 
 type Choice = (Int, Int)
 
@@ -37,7 +37,15 @@ onPath = Paths . lift . lift
 branch :: Int -> Predicate -> Paths result -> Paths result -> Paths result
 branch point (Predicate condition guard) yes no = do
     onPath (ensure (Predicate guard (SBV.literal True)))
-    decide [(branchName (point, 1), condition, yes), (branchName (point, 2), SBV.sNot condition, no)]
+    decide (filter (\(_, feasible, _) -> SBV.unliteral feasible /= Just False)
+        [(branchName (point, 1), condition, yes), (branchName (point, 2), SBV.sNot condition, no)])
+
+-- Terminate this path without executing the caller's postconditions.
+stopAtLimit :: Int -> Paths result
+stopAtLimit limit = Paths $ StateT $ \(Trace remaining trace) -> ContT $ \_ ->
+    case remaining of
+        Just (_ : _) -> error "Replay extends beyond the step limit; increase MAX_STEPS"
+        _ -> recordStepLimit (unwords (reverse trace)) limit
 
 branchName :: Choice -> String
 branchName (point, arm) = "P" ++ show point ++ "B" ++ show arm

@@ -11,8 +11,11 @@ make test                   # Run all regression tests
 make test CASE=ID           # Run every test for ID
 make test CASE=IntToken     # Run every test for IntToken
 make test CASE=StringToken  # Run every test for StringToken
+make test CASE=AtomicBool   # Check atomic Boolean transitions and identity
+make test CASE=Steps        # Check pcs, calls, deferred NEXTHOP and step limits
 make test CASE=Schedule     # Run the generated-code scheduling tests
 make test CASE=File         # Run boundary tests for the generated File.write
+make test CASE=SpinLock     # Check a protected counter and bounded spinning
 make list-tests             # List the available test objects
 ```
 
@@ -66,7 +69,16 @@ through later operations without narrowing the original token.
 `ensure` records an assertion under its current premises and branch guards.
 `checkProof` returns one result per assertion in source order, distinguishing
 counterexamples, unreachable branches, inconsistent premises, and inconclusive
-checks. `runProof` fails unless every assertion is proved.
+checks. Bounded execution can also return `StepLimitReached limit` without
+running the unfinished path's postconditions. `runProof` fails unless every
+assertion is proved.
+
+`Primitives.AtomicBool` allocates an identity with `newAtomicBool`, initially
+false. Use `boolean True`/`boolean False` or `fromPredicate` for Boolean values.
+`swap flag value` returns `(updatedFlag, previousValue)` and `store flag value`
+returns the updated flag. Both preserve `atomicBoolID`. The generated
+interpreter commits each operation as one shared access. `asPredicate` converts
+a Boolean value to a condition for symbolic branching.
 
 `newStringToken` creates a fresh, fixed but unknown string, possibly empty.
 `(++)` concatenates its source fragments, `stringLength` returns an `IntToken`,

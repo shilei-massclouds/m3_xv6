@@ -2,6 +2,7 @@
 props:
     content: String = newString()
     offset: Int = newIntInRange(0, content.len + 1)
+    lock: SpinLock = newSpinLock()
 
 write(bytes: String) -> Int:
     IF bytes.len == 0:
@@ -9,6 +10,8 @@ write(bytes: String) -> Int:
     let content = self.content
     let offset = self.offset
     let new_offset = offset + bytes.len
+    self.lock.acquire()
     self.content = content[0:offset] ++ bytes ++ content[new_offset:]
     self.offset = new_offset
+    self.lock.release()
     RETURN bytes.len

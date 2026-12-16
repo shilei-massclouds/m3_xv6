@@ -1,85 +1,132 @@
 # Spec translator
 
-Run `make translate` from the repository root to translate `fs/*.spec` to
-`build/generated/`. The translator uses the Python 3.10+ standard library and
-reads its Haskell entry point template from `library/templates/Main.hs.in`.
-`__verify__.spec` becomes `Main.hs`; other basenames get an uppercase first
-letter, with the rest of the name unchanged.
+Run `make translate` from the repository root to translate `fs/*.spec` and their
+referenced `sync/*.spec` models into `build/generated/`. The translator uses the
+Python 3.10+ standard library. `__verify__.spec` becomes `Main.hs`; other files
+use the type spelling declared in properties/globals, or an uppercase first
+letter when no spelling is declared. Thus `sync/spinlock.spec` becomes `SpinLock`.
+The Haskell entry point template is `library/templates/Main.hs.in`.
 
-`make` (or `make build`) translates and compiles the project. `make run`
-translates, compiles, and runs its proof. Run `make translate` first if
-invoking Cabal directly to build the executable.
-`fs/file.spec` models a write at the current offset. It preserves the prefix
-and any untouched suffix, extends the file if needed, and advances the offset
-by the number of bytes written. `make run` proves the postcondition in
-`fs/__verify__.spec` separately on each feasible path. The current unlocked
-example has 73 paths: 7 prove the postcondition and 66 refute it. Any refuted
-or inconclusive path makes the command exit unsuccessfully after reporting the
-totals.
+`make` (or `make build`) translates and compiles. `make run` also executes the
+verifier. Run `make translate` before invoking Cabal directly to build it.
 
-Methods can use `IF predicate:`, optional `ELSE:`, and early `RETURN`.
-Each read or write of the shared receiver is a scheduling point; a statement
-cannot perform more than one shared access. For example, write
-`let offset = self.offset` before using `offset` in a calculation or `IF`.
-The local holds a value snapshot, not a reference to a shared field. Pure local
-statements, `IF` decisions, and method returns do not add scheduling points.
-`IF` still explores its true and false arms under separate symbolic constraints.
+## Instructions and execution position
 
-`make run` compiles one verifier, then enumerates schedules in that executable.
-For each path, it asks the solver whether the assumptions and path conditions
-can hold while the postcondition is false. An unsatisfiable query proves that
-path; a satisfiable query supplies concrete counterexample inputs. These inputs
-are a witness to failed verification, not samples used to establish a proof.
-For the first counterexample, it prints the shared accesses as one spec statement
-per line, prefixed with the process name and followed by the source location:
+Each process retains `steps`, an immutable instruction program covering its
+entry and the methods it calls. Processes share the generated program, but own
+separate `machine` states: a pc (`cursor`), a call stack, locals/arguments and an
+instruction count. `proc.cursor` exposes the same pc as `proc.machine.cursor`.
+Calls push a frame with the return address and destination; returns restore the
+caller. Nested receiver paths are encoded in the compiled instruction targets,
+so the pc also tracks progress inside `File.write` and `SpinLock.acquire`.
+
+Methods support `let`, shared-field assignments, nested method calls, `IF` with
+optional `ELSE`, and early `RETURN`. Methods with a return type must return on
+every path; methods without one return `()` implicitly. `Bool` arguments,
+results and the literals `True`/`False` are supported. Calls must occupy their
+own statement or the whole right side of `let`. Composite properties use their
+model's constructor, for example `lock: SpinLock = newSpinLock()`.
+
+Each shared primitive read/write is a scheduling point. A statement cannot
+perform multiple shared accesses: first use `let offset = self.offset`, then
+calculate with `offset`. Locals hold snapshots. Pure calculations, branches,
+calls and returns execute normally but do not introduce scheduling choices.
+Symbolic `IF` conditions explore both feasible arms. A statically false arm is
+omitted, which avoids expanding impossible spin retries.
+
+## AtomicBool, spinlocks and NEXTHOP
+
+`Primitives.AtomicBool` implements `newAtomicBool()` (initially `False`),
+`swap(value)` (returns the previous Boolean), and `store(value)` (void).
+Each swap is one atomic read/modify/write scheduling point; each store is one
+write scheduling point. Updates preserve the atomic object's identity and pass
+symbolic state explicitly instead of using a mutable Haskell reference.
+
+`SpinLock` is compiled from ordinary spec code in `sync/spinlock.spec`.
+`NEXTHOP acquire()` sets a one-shot successor for the current invocation. The
+rest of that invocation still runs. On its normal return, the successor replaces
+the invocation in the same call level, with fresh target arguments/locals and
+the original return address. The override is consumed at that point. An
+unsuccessful acquire therefore retries without growing the call stack; a
+successful acquire returns to the suspended write with its snapshots intact.
+If multiple NEXTHOP statements execute before return, the last one wins.
+The target must have the current invocation's return type.
+
+A lock does not combine its critical section into one instruction. The
+scheduler still explores individual accesses inside it, including another
+process's failed acquire attempts between the holder's writes. The current
+`fs/file.spec` intentionally reads content and offset before acquiring the
+lock. Its stale snapshots still yield counterexamples; the verifier does not
+move those reads inside the critical section.
+
+## Step limit and proof results
+
+`make run` defaults to **48 instructions per path, summed across processes**.
+Use `make run MAX_STEPS=80` to change it, or `--max-steps 80` when invoking the
+executable. This counts shared accesses, pure calculations, branches, calls,
+NEXTHOP, returns and generated control jumps. It is not a count of spec lines
+or thread switches. It also bounds loops with no shared access. Finishing on
+the final allowed instruction succeeds; needing another instruction stops the
+path. A later START/JOIN uses the accumulated counts already in the processes.
+
+A feasible unfinished prefix is reported as `incomplete` (`StepLimitReached`),
+and its postconditions are not evaluated. It never counts as proved. A refuted,
+incomplete or inconclusive path makes the command exit unsuccessfully. Bounded
+exploration makes no claim about executions beyond the limit or fairness.
+At 48 steps the current File example has 2231 paths: 25 proved, 540 refuted,
+and 1666 incomplete.
+
+The verifier enumerates schedules in one executable. For each complete path,
+the solver checks whether assumptions and path conditions permit the
+postcondition to be false. Unsatisfiability proves that path; satisfiability
+gives concrete counterexample inputs. These inputs witness a failure; they
+are not samples used to establish the proof.
+
+## Counterexamples and replay
+
+The first counterexample displays shared accesses as spec statements:
 
 ```text
-Proc0: let offset = self.offset  (file.spec:10)
-Proc1: let offset = self.offset  (file.spec:10)
-Proc0: self.offset = new_offset  (file.spec:13)
-Proc1: self.offset = new_offset  (file.spec:13)
+Proc0: let offset = self.offset  (file.spec:11)
+Proc1: let offset = self.offset  (file.spec:11)
+Proc0: self.offset = new_offset  (file.spec:15)
+Proc1: self.offset = new_offset  (file.spec:15)
 ```
 
-The display uses the spec text embedded at translation time and omits pure local
-operations and branch decisions. It also prints a solver model and saves the
-complete path to a new file under `build/replays/`, with one decision per line.
-It prints a short command to check just that path:
+The display includes accesses in nested methods and omits pure instructions
+and branch decisions. The solver model follows it. The complete decision trace
+is saved under `build/replays/`, one decision per line:
 
 ```text
-Replay: make run REPLAY_FILE='build/replays/counterexample12345-0.replay'
+Replay: make run MAX_STEPS=48 REPLAY_FILE='build/replays/counterexample12345-0.replay'
 ```
 
-Each counterexample gets a unique filename, so later runs preserve earlier
-replays. These files are ignored by Git and retained by `make clean`.
-Replay fixes the branch choices and shared-access order; the solver still checks
-the path symbolically and may produce different counterexample input values.
-The inline `make run REPLAY='…'` form remains available. Use either `REPLAY_FILE`
-or `REPLAY`, not both. When invoking the executable directly, use
-`--replay-file FILE` or `--replay 'DECISION ...'`.
+Unique filenames preserve earlier replays. Git ignores these files and
+`make clean` retains them. Replay fixes branch choices and the shared-access
+order; it still checks the chosen path symbolically. Use the printed step
+limit to reproduce the same exploration boundary. Legacy inline
+`make run REPLAY='…'` also works. Specify either REPLAY_FILE or REPLAY.
+The executable accepts `--replay-file FILE` or `--replay 'DECISION ...'`.
 
-Trace tokens such as `P1B2` select the false arm of decision point 1 (branch 1 is
-true); tokens such as `Proc0:file.spec:9:read-content` select the next shared
-access. The translator does not emit separate per-path modules; `make clean`
-removes old generated modules from previous versions.
+`P1B2` selects the false arm of decision point 1 (B1 is true).
+`Proc0:spinlock.spec:6:swap` selects one shared access, including a retry when
+that source line executes again. The translator emits one set of modules,
+not a module per path.
 
-`make test CASE=Schedule` checks nested branches, mixed verification results,
-process selection, completion, and preservation of object identities and
-private properties using the fixture under `translator/test/schedule/`.
-`make test CASE=File` checks empty writes, overwrites, and extension past EOF
-against the generated `File.hs`. It also checks the 73 paths, both serial
-orders, and replay of a lost update. `make test` includes both suites alongside
-the primitive tests.
+## Tests and current subset
 
-The translator accepts initializer expressions over earlier properties and
-process entries with straight-line calls to the shared object's methods.
-Within a method, each `self.<property>` assignment produces a new receiver
-version; existing `let` bindings still refer to their earlier values. Each
-method path must end in `RETURN`.
+`make test` includes primitive tests and generated-code suites. Select an
+object with `CASE=AtomicBool`, `CASE=Steps`, `CASE=Schedule`, `CASE=File` or
+`CASE=SpinLock`. The suites check atomic state/identity, explicit nested pcs,
+deferred one-shot jumps, stack reuse, local-only loops, exact step bounds,
+process selection, boundary writes, serial and stale-read schedules, spinning
+inside a critical section, replay, and a counter whose reads are inside the
+lock. Every complete counter path proves mutual exclusion; bounded prefixes
+are still reported as unfinished.
 
-`globals` supports one shared object and one process type, with any number of
-instances of that process type. `START` must immediately precede a `JOIN` with
-the same targets; the pair explores every order of the shared accesses that
-preserves each process's program order. Process properties are private to their
-thread inside that region and are available to the main verifier outside it.
-The current subset does not support object-valued fields or parameters,
-locally constructed composite objects, or locks.
+Globals support one shared root object and one process type, with any number
+of instances. START must immediately precede JOIN with the same targets.
+Properties can contain nonrecursive composite objects at fixed receiver paths;
+object-valued parameters/returns, arbitrary object aliases, and locally
+constructed composite objects are not supported. Process properties remain
+private and available to the main verifier outside the scheduled region.

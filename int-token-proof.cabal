@@ -5,7 +5,7 @@ build-type: Simple
 
 library
     hs-source-dirs: library
-    exposed-modules: Primitives.ID, Primitives.IntToken, Primitives.StringToken, Verification.Paths, Verification.Steps
+    exposed-modules: Primitives.ID, Primitives.IntToken, Primitives.StringToken, Primitives.AtomicBool, Verification.Paths, Verification.Steps
     other-modules: Primitives.ID.Internal, Primitives.IntToken.Internal
     build-depends: base >= 4.16 && < 5, sbv >= 10.10 && < 15, transformers >= 0.5 && < 0.7
     default-language: Haskell2010
@@ -14,7 +14,7 @@ library
 executable int-token-proof
     hs-source-dirs: build/generated
     main-is: Main.hs
-    other-modules: File, Proc
+    other-modules: File, Proc, SpinLock
     build-depends: base >= 4.16 && < 5, directory >= 1.3 && < 1.4, int-token-proof
     default-language: Haskell2010
     ghc-options: -Wall
@@ -32,21 +32,32 @@ test-suite file-tests
     type: exitcode-stdio-1.0
     hs-source-dirs: translator/test, build/generated
     main-is: FileSpec.hs
-    other-modules: File, Main, Proc
+    other-modules: File, Main, Proc, SpinLock
     build-depends: base >= 4.16 && < 5, directory >= 1.3 && < 1.4, int-token-proof
     default-language: Haskell2010
     ghc-options: -Wall -main-is FileSpec
+
+test-suite spinlock-tests
+    type: exitcode-stdio-1.0
+    hs-source-dirs: translator/test, build/translator-test/spinlock
+    main-is: SpinLockSpec.hs
+    other-modules: Main, Counter, Worker, SpinLock
+    build-depends: base >= 4.16 && < 5, directory >= 1.3 && < 1.4, int-token-proof
+    default-language: Haskell2010
+    ghc-options: -Wall -main-is SpinLockSpec
 
 test-suite int-token-tests
     type: exitcode-stdio-1.0
     hs-source-dirs: library/test
     main-is: Main.hs
     other-modules:
+        Primitives.AtomicBoolSpec
         Primitives.IDSpec
         Primitives.IntTokenScenarios
         Primitives.IntTokenSpec
         Primitives.StringTokenScenarios
         Primitives.StringTokenSpec
+        Verification.StepsSpec
     build-depends: base >= 4.16 && < 5, int-token-proof
     default-language: Haskell2010
     ghc-options: -Wall
