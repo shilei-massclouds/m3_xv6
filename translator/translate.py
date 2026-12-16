@@ -215,8 +215,10 @@ def object_source(spec, models, points, process=None, shared=None):
     initializers, assignments = initialized_props(spec.props, models)
     fields_text = ", ".join(["id = identity", *assignments])
     exports = ", ".join([f"{spec.name}(..)", f"new{spec.name}", "program", *(f"{spec.name}.{name}" for name in names)])
+    control_import = "import Verification.Control (current)\n" if "Atomic.swapUntil" in code else ""
     return (f"{{-# LANGUAGE OverloadedRecordDot #-}}\n\nmodule {spec.name} ({exports}) where\n\n{IMPORTS}\n"
             + "".join(f"import qualified {name}\n" for name in imports)
+            + control_import
             + "import Verification.Paths (Paths)\nimport Verification.Steps\n\n"
             + f"{record(spec.name, members)}\n\nnew{spec.name} :: Proof {spec.name}\nnew{spec.name} = do\n"
             + f"    identity <- newID\n{initializers}    pure {spec.name} {{{fields_text}}}\n\n"
@@ -399,7 +401,7 @@ def translate(source_dir, output_dir, template_dir):
     main, shared, process = main_source(entry, models, template)
     points = {line: number for number, line in enumerate(
         (line for spec in models.values() for method in [*spec.methods, *([spec.entry] if spec.entry else [])] for line in method.body
-         if re.fullmatch(r"IF\s+(.+):", line.text)), 1)}
+         if re.fullmatch(r"IF\s+(.+):", line.text) or re.search(r"\.swap_until\s*\(", line.text)), 1)}
     outputs = {name: process_source(spec, shared, models) if spec.entry is not None else object_source(
                    spec, models, points, process if name == shared.type_name else None, shared)
                for name, spec in models.items()}

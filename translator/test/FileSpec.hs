@@ -70,19 +70,24 @@ checkWhen condition paths verify =
 interleavings :: IO ()
 interleavings = do
     let accesses slot =
-            map ((slot ++ ":") ++) ["file.spec:10:read-content", "file.spec:11:read-offset", "spinlock.spec:6:swap"]
-            ++ ["P2B2"]
-            ++ map ((slot ++ ":") ++) ["file.spec:14:write-content", "file.spec:15:write-offset", "spinlock.spec:11:store"]
+            map ((slot ++ ":") ++) ["file.spec:10:read-content", "file.spec:11:read-offset", "spinlock.spec:6:swap_until"]
+            ++ ["P2B1"]
+            ++ map ((slot ++ ":") ++) ["file.spec:14:write-content", "file.spec:15:write-offset", "spinlock.spec:9:store_notify"]
         first = accesses "Proc0"
         second = accesses "Proc1"
         bothNonempty = ["P1B2", "P1B2"]
         lostUpdate = bothNonempty ++ take 2 first ++ take 2 second ++ drop 2 first ++ drop 2 second
     mapM_ (checkReplay True) [bothNonempty ++ first ++ second, bothNonempty ++ second ++ first]
     checkReplay False lostUpdate
-    -- The waiter can spin between the holder's two writes inside the critical section.
-    let spinning = bothNonempty ++ take 2 first ++ take 2 second ++ take 3 (drop 2 first)
-            ++ ["Proc1:spinlock.spec:6:swap", "P2B1"] ++ drop 5 first ++ drop 2 second
-    checkReplay False spinning
+    -- A failed attempt can interleave the holder's writes, then wait until release.
+    let waiting = bothNonempty ++ take 2 first ++ take 2 second ++ take 3 (drop 2 first)
+            ++ ["Proc1:spinlock.spec:6:swap_until", "P2B2"] ++ drop 5 first ++ drop 2 second
+    checkReplay False waiting
+    (setup, paths) <- checkTraces Nothing Generated.verification
+    case ([() | (_, [Proved]) <- paths], [() | (_, [Refuted _]) <- paths]) of
+        (_ : _, _ : _) | all (Prelude.== Proved) setup,
+            all (\(_, results) -> case results of [Proved] -> True; [Refuted _] -> True; _ -> False) paths -> pure ()
+        _ -> fail ("All File paths should complete, including stale-read counterexamples: " ++ show (setup, paths))
   where
     checkReplay expected decisions = do
         (setup, paths) <- checkTraces (Just decisions) (Generated.verificationWithLimit 48)

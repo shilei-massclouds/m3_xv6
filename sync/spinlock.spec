@@ -3,9 +3,7 @@ props:
     flag: AtomicBool = newAtomicBool()
 
 acquire():
-    let flag = self.flag.swap(True)
-    IF flag == True:
-        NEXTHOP acquire()
+    self.flag.swap_until(True, False, current)
 
 release():
-    self.flag.store(False)
+    self.flag.store_notify(False)

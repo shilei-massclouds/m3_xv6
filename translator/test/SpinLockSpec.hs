@@ -5,21 +5,24 @@ module SpinLockSpec (main) where
 import Prelude hiding ((==))
 import qualified Prelude
 import qualified Counter
+import Data.List (isPrefixOf, isSuffixOf)
 import qualified Main as Generated
 import Primitives.AtomicBool (atomicBoolID)
+import qualified Primitives.AtomicBool as Atomic
 import Primitives.IntToken
 import qualified SpinLock
-import Verification.Paths (checkTraces, forPaths, onPath)
+import Verification.Paths (Paths, checkTraces, forPaths, onPath)
+import qualified Verification.Steps as VM
+import qualified Worker
 
 main :: IO ()
 main = do
     (setup, paths) <- checkTraces Nothing (Generated.verificationWithLimit 32)
-    let complete = [trace | (trace, [Proved]) <- paths]
-        incomplete = [trace | (trace, [StepLimitReached 32]) <- paths]
-        unexpected = [(trace, results) | (trace, results) <- paths,
-            results Prelude./= [Proved], results Prelude./= [StepLimitReached 32]]
-    if not (null complete) && not (null incomplete) && null unexpected && all (Prelude.== Proved) setup
-        then pure () else fail (show (setup, length complete, length incomplete, unexpected))
+    if not (null paths) && all ((Prelude.== [Proved]) . snd) paths && all (Prelude.== Proved) setup
+        then pure () else fail ("All protected counter paths should complete and prove: " ++ show (setup, paths))
+    (_, limited) <- checkTraces Nothing (Generated.verificationWithLimit 1)
+    if map snd limited Prelude.== [[StepLimitReached 1]]
+        then pure () else fail (show limited)
     runProof $ do
         initial <- Counter.newCounter
         forPaths (Counter.outer initial) $ \(updated, answer) -> do
@@ -34,4 +37,112 @@ main = do
         error "The generated local-only retry must stop at the instruction limit"
     if map snd looping Prelude.== [[StepLimitReached 48]]
         then pure () else fail (show looping)
-    putStrLn "Spinlock mutual exclusion, incomplete paths and deferred NEXTHOP checks passed."
+    runProof broadcastChecks
+    stalledChecks
+    putStrLn "Spinlock, global notification, waiting stalls and NEXTHOP checks passed."
+
+accessAt :: String -> String -> Int
+accessAt file operation = case
+    [position | (position, instruction) <- zip [0..] Counter.program,
+        label <- case instruction of
+            VM.Shared name _ -> [name]
+            VM.SharedControl name _ _ -> [name]
+            _ -> [],
+        (file ++ ":") `isPrefixOf` label, (":" ++ operation) `isSuffixOf` label] of
+    [position] -> position
+    positions -> error ("Expected one access: " ++ show (file, operation, positions))
+
+at :: Generated.ProcSlot -> Int -> Generated.Global -> Generated.Global
+at slot position global =
+    let proc = Generated.getProc slot global
+    in Generated.setProc slot (proc {Worker.machine = VM.start position []}) global
+
+lockedGlobal :: Proof Generated.Global
+lockedGlobal = do
+    global <- Generated.newGlobal
+    let counter = global.counter
+        lock = counter.lock
+    pure (global {Generated.counter = counter
+        {Counter.lock = lock {SpinLock.flag = Atomic.store lock.flag (Atomic.boolean True)},
+         Counter.other = Atomic.store counter.other (Atomic.boolean True)}})
+
+oneAccess :: Generated.ProcSlot -> Generated.Global -> Paths Generated.Global
+oneAccess slot global = do
+    (ready, pending) <- Generated.prepare 48 slot global
+    case pending of
+        [access] -> Generated.commit access ready
+        _ -> error "Expected exactly one Running process access"
+
+broadcastChecks :: Proof ()
+broadcastChecks = do
+    initial <- lockedGlobal
+    let acquirePC = accessAt "spinlock.spec" "swap_until"
+        otherPC = accessAt "counter.spec" "swap_until"
+        notifyPC = accessAt "spinlock.spec" "store_notify"
+        prepared = at Generated.Worker0 acquirePC
+            (at Generated.Worker1 otherPC (at Generated.Worker2 notifyPC initial))
+    forPaths (do
+        first <- oneAccess Generated.Worker0 prepared
+        waiting <- oneAccess Generated.Worker1 first
+        (skipped, pending) <- Generated.prepare 1 Generated.Worker0 waiting
+        if null pending && VM.instructionsRun skipped.worker0.machine Prelude.== 1
+            && VM.runState skipped.worker0.machine Prelude.== VM.BusyCheck
+            then pure () else error "A BusyCheck process must be skipped without spending steps"
+        notified <- oneAccess Generated.Worker2 skipped
+        if VM.runState notified.worker0.machine Prelude.== VM.Running
+            && VM.runState notified.worker1.machine Prelude.== VM.Running
+            && VM.cursor notified.worker0.machine Prelude.== VM.At acquirePC
+            && VM.cursor notified.worker1.machine Prelude.== VM.At otherPC
+            && VM.cursor notified.worker2.machine Prelude.== VM.At (notifyPC + 1)
+            then pure () else error "store_notify must wake every waiter, preserving their pcs"
+        unrelated <- oneAccess Generated.Worker1 notified
+        if VM.runState unrelated.worker1.machine Prelude.== VM.BusyCheck
+            && VM.instructionsRun unrelated.worker1.machine Prelude.== 2
+            then pure () else error "An unrelated waiter must recheck and may wait again"
+        resumed <- oneAccess Generated.Worker0 unrelated
+        if VM.runState resumed.worker0.machine Prelude.== VM.Running
+            && VM.cursor resumed.worker0.machine Prelude.== VM.At (acquirePC + 1)
+            && VM.instructionsRun resumed.worker0.machine Prelude.== 2
+            then pure resumed else error "The released lock should be acquired only by the retry") $ \updated -> do
+                let (_, previous) = Atomic.swap updated.counter.lock.flag (Atomic.boolean False)
+                ensure (previous == Atomic.boolean True)
+                ensure (atomicBoolID updated.counter.lock.flag == atomicBoolID initial.counter.lock.flag)
+    -- Broadcast does not restart an already finished process.
+    let finished = (VM.start 0 []) {VM.cursor = VM.Done, VM.frames = [], VM.result = Just VM.VUnit}
+        proc = initial.worker1
+        withFinished = initial {Generated.worker1 = proc {Worker.machine = finished}}
+        awakened = Generated.wakeBusy withFinished
+    if VM.cursor awakened.worker1.machine Prelude.== VM.Done
+        && VM.instructionsRun awakened.worker1.machine Prelude.== 0
+        then pure () else error "Broadcast must preserve finished processes"
+
+stalledChecks :: IO ()
+stalledChecks = do
+    let waiters = do
+            initial <- onPath lockedGlobal
+            let prepared = at Generated.Worker0 (accessAt "spinlock.spec" "swap_until")
+                    (at Generated.Worker1 (accessAt "counter.spec" "swap_until") initial)
+            _ <- Generated.schedule [Generated.Worker0, Generated.Worker1] prepared
+            error "Postconditions must not run when every unfinished process is BusyCheck"
+    (setup, stalled) <- checkTraces Nothing waiters
+    if all (Prelude.== Proved) setup && length stalled Prelude.== 2
+        && all ((Prelude.== [WaitingStalled]) . snd) stalled
+        then pure () else fail (show (setup, stalled))
+    selected <- case stalled of
+        (trace, _) : _ -> pure (words trace)
+        [] -> fail "Expected a stalled trace to replay"
+    (_, replayed) <- checkTraces (Just selected) waiters
+    if replayed Prelude.== [(unwords selected, [WaitingStalled])]
+        then pure () else fail (show replayed)
+    (_, plainStore) <- checkTraces Nothing $ do
+        initial <- onPath lockedGlobal
+        let prepared = at Generated.Worker0 (accessAt "spinlock.spec" "swap_until")
+                (at Generated.Worker2 (accessAt "counter.spec" "store") initial)
+        waiting <- oneAccess Generated.Worker0 prepared
+        stored <- oneAccess Generated.Worker2 waiting
+        if VM.runState stored.worker0.machine Prelude.== VM.BusyCheck
+            then pure () else error "Ordinary store must not notify waiters"
+        _ <- Generated.schedule [Generated.Worker0, Generated.Worker2] stored
+        error "A plain store cannot resume a BusyCheck process"
+    if map snd plainStore Prelude.== [[WaitingStalled]]
+        then pure () else fail (show plainStore)

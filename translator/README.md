@@ -14,8 +14,8 @@ verifier. Run `make translate` before invoking Cabal directly to build it.
 
 Each process retains `steps`, an immutable instruction program covering its
 entry and the methods it calls. Processes share the generated program, but own
-separate `machine` states: a pc (`cursor`), a call stack, locals/arguments and an
-instruction count. `proc.cursor` exposes the same pc as `proc.machine.cursor`.
+separate `machine` states: a pc (`cursor`), Running/BusyCheck status, a call
+stack, locals/arguments and an instruction count. `proc.cursor` exposes the same pc as `proc.machine.cursor`.
 Calls push a frame with the return address and destination; returns restore the
 caller. Nested receiver paths are encoded in the compiled instruction targets,
 so the pc also tracks progress inside `File.write` and `SpinLock.acquire`.
@@ -42,19 +42,47 @@ Each swap is one atomic read/modify/write scheduling point; each store is one
 write scheduling point. Updates preserve the atomic object's identity and pass
 symbolic state explicitly instead of using a mutable Haskell reference.
 
-`SpinLock` is compiled from ordinary spec code in `sync/spinlock.spec`.
-`NEXTHOP acquire()` sets a one-shot successor for the current invocation. The
-rest of that invocation still runs. On its normal return, the successor replaces
-the invocation in the same call level, with fresh target arguments/locals and
-the original return address. The override is consumed at that point. An
-unsuccessful acquire therefore retries without growing the call stack; a
-successful acquire returns to the suspended write with its snapshots intact.
-If multiple NEXTHOP statements execute before return, the last one wins.
-The target must have the current invocation's return type.
+`SpinLock` is compiled from ordinary spec code in `sync/spinlock.spec`:
+
+```text
+acquire():
+    self.flag.swap_until(True, False, current)
+
+release():
+    self.flag.store_notify(False)
+```
+
+`swap_until(value, expected_old, current)` performs one atomic swap. If its old
+value equals `expected_old`, the current process advances normally. Otherwise
+it stays at that instruction with its call frames and locals intact, and enters
+BusyCheck. This attempt consumes one instruction. BusyCheck processes do not
+participate in scheduling or spend instructions while waiting.
+
+`store_notify(value)` commits the store and changes every unfinished BusyCheck
+process to Running in the same transition. It needs no `current` argument.
+Notification is global, including waiters on unrelated AtomicBool objects;
+there are no versions, watched targets or waiting collections. Woken processes
+keep their pcs and must actually retry the swap before proceeding. A failed
+retry returns to BusyCheck without issuing another notification. Ordinary
+`store` and `swap` do not wake processes. Finished processes remain finished.
+
+`current` is a reserved execution-context capability supplied by the interpreter
+inside nested calls; it cannot be shadowed by a parameter/local or stored as a
+spec value. Atomic primitives return state and control effects to the
+interpreter, which commits them to the executing process. A symbolic comparison
+of the old value and expected value explores both feasible outcomes.
+
+`NEXTHOP` remains available for general control flow. It sets a one-shot
+successor for the current invocation. The rest of that invocation still runs.
+On normal return, the successor replaces the invocation in the same call level,
+with fresh target arguments/locals and the original return address. The
+override is consumed then. If several execute before return, the last wins.
+The target must have the current invocation's return type. SpinLock no longer
+needs NEXTHOP: swap_until itself pauses the instruction until a retry succeeds.
 
 A lock does not combine its critical section into one instruction. The
 scheduler still explores individual accesses inside it, including another
-process's failed acquire attempts between the holder's writes. The current
+process's failed acquire attempt between the holder's writes. The current
 `fs/file.spec` intentionally reads content and offset before acquiring the
 lock. Its stale snapshots still yield counterexamples; the verifier does not
 move those reads inside the critical section.
@@ -69,12 +97,16 @@ or thread switches. It also bounds loops with no shared access. Finishing on
 the final allowed instruction succeeds; needing another instruction stops the
 path. A later START/JOIN uses the accumulated counts already in the processes.
 
-A feasible unfinished prefix is reported as `incomplete` (`StepLimitReached`),
+A feasible prefix that reaches the step limit is reported as `incomplete` (`StepLimitReached`),
 and its postconditions are not evaluated. It never counts as proved. A refuted,
-incomplete or inconclusive path makes the command exit unsuccessfully. Bounded
+incomplete, stalled or inconclusive path makes the command exit unsuccessfully. Bounded
 exploration makes no claim about executions beyond the limit or fairness.
-At 48 steps the current File example has 2231 paths: 25 proved, 540 refuted,
-and 1666 incomplete.
+If selected processes remain unfinished but all are BusyCheck, the path is
+reported as `stalled` (`WaitingStalled`) rather than completed or step-limited.
+Its postconditions are not evaluated. The first stalled trace is displayed and
+saved for replay when there is no postcondition counterexample.
+At 48 steps the current File example has 151 paths: 17 proved, 134 refuted,
+zero incomplete and zero stalled.
 
 The verifier enumerates schedules in one executable. For each complete path,
 the solver checks whether assumptions and path conditions permit the
@@ -109,8 +141,9 @@ limit to reproduce the same exploration boundary. Legacy inline
 The executable accepts `--replay-file FILE` or `--replay 'DECISION ...'`.
 
 `P1B2` selects the false arm of decision point 1 (B1 is true).
-`Proc0:spinlock.spec:6:swap` selects one shared access, including a retry when
-that source line executes again. The translator emits one set of modules,
+`Proc0:spinlock.spec:6:swap_until` selects one shared attempt, including a
+retry after notification. Its following branch token selects success (B1) or
+BusyCheck (B2). Skipped waiting processes add no replay decisions. The translator emits one set of modules,
 not a module per path.
 
 ## Tests and current subset
@@ -119,10 +152,13 @@ not a module per path.
 object with `CASE=AtomicBool`, `CASE=Steps`, `CASE=Schedule`, `CASE=File` or
 `CASE=SpinLock`. The suites check atomic state/identity, explicit nested pcs,
 deferred one-shot jumps, stack reuse, local-only loops, exact step bounds,
-process selection, boundary writes, serial and stale-read schedules, spinning
-inside a critical section, replay, and a counter whose reads are inside the
-lock. Every complete counter path proves mutual exclusion; bounded prefixes
-are still reported as unfinished.
+process selection, boundary writes, serial and stale-read schedules, failed
+acquire attempts inside a critical section, replay, and a counter whose reads
+are inside the lock. Counter schedules all complete and prove under the
+default bound. Tests also cover global notifications, unrelated waiters,
+ordinary stores without notification, waiting stalls, symbolic wait conditions,
+and preserved pcs/locals across suspension. Smaller bounds still stop execution;
+local-only NEXTHOP loops remain protected.
 
 Globals support one shared root object and one process type, with any number
 of instances. START must immediately precede JOIN with the same targets.

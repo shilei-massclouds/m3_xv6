@@ -1,6 +1,7 @@
 props:
     value: Int = newIntInRange(0, 1)
     lock: SpinLock = newSpinLock()
+    other: AtomicBool = newAtomicBool()
 
 increment():
     self.lock.acquire()
@@ -21,3 +22,9 @@ outer() -> Int:
 
 spin():
     NEXTHOP spin()
+
+wait_other():
+    self.other.swap_until(True, False, current)
+
+store_plain():
+    self.lock.flag.store(False)

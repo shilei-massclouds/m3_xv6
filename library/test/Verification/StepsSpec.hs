@@ -1,10 +1,12 @@
 module Verification.StepsSpec (testCases) where
 
-import Prelude hiding ((==))
+import Prelude hiding ((==), (/=))
 import qualified Prelude
-import Primitives.AtomicBool (asPredicate, boolean)
+import Primitives.AtomicBool (AtomicBool, asPredicate, boolean)
+import qualified Primitives.AtomicBool as Atomic
 import Primitives.IntToken
-import Verification.Paths (checkTraces)
+import Verification.Control (current)
+import Verification.Paths (checkTraces, onPath)
 import Verification.Steps
 
 testCases :: [(String, IO ())]
@@ -12,6 +14,8 @@ testCases =
     [ ("NEXTHOP is deferred, consumed once and preserves the caller", deferredHop)
     , ("all instructions count and exact-bound completion succeeds", instructionLimit)
     , ("a loop without shared accesses is bounded", pureLoop)
+    , ("BusyCheck preserves pc and locals without consuming steps", waitingState)
+    , ("symbolic swap_until explores completion and waiting", symbolicWait)
     ]
 
 -- The first attempt schedules a retry, then still performs another shared access.
@@ -41,8 +45,9 @@ deferredHop = do
         case progress of
             Suspended _ paused access -> do
                 let position = (cursor paused, length (frames paused))
-                    (updated, next) = access events
+                (updated, next, _) <- access events
                 walk updated next (positions ++ [position])
+            Blocked _ -> error "NEXTHOP does not suspend the process"
             Completed final
                 | events Prelude.== ["attempt", "after-hop", "attempt", "outer"]
                 , positions Prelude.== [(At 4, 2), (At 7, 2), (At 4, 2), (At 2, 1)]
@@ -69,3 +74,57 @@ pureLoop = do
         error "A nonterminating local loop must stop at the bound"
     if map snd paths Prelude.== [[StepLimitReached 10]]
         then pure () else fail (show paths)
+
+waitingProgram :: [Step AtomicBool]
+waitingProgram =
+    [ Local (bind "saved" (VInt 7))
+    , SharedControl "attempt" 3 (\flag frame ->
+        let (updated, effect) = Atomic.swapUntil flag (boolean True) (boolean False) current
+        in (updated, frame, effect))
+    , Return (get "saved")
+    ]
+
+waitingState :: IO ()
+waitingState = do
+    (setup, paths) <- checkTraces Nothing $ do
+        initial <- onPath Atomic.newAtomicBool
+        progress <- advance 20 0 waitingProgram (start 0 [])
+        case progress of
+            Suspended _ _ attempt -> do
+                (locked, waiting, signal) <- attempt (Atomic.store initial (boolean True))
+                if cursor waiting Prelude.== At 1 && runState waiting Prelude.== BusyCheck
+                    && instructionsRun waiting Prelude.== 2 && signal Prelude.== Quiet
+                    then pure () else error "Failed swap must park at its own pc"
+                paused <- advance 0 0 waitingProgram waiting
+                case paused of
+                    Blocked same | instructionsRun same Prelude.== 2 -> pure ()
+                    _ -> error "Skipping BusyCheck must not consume any instructions"
+                ready <- advance 20 0 waitingProgram (wake waiting)
+                case ready of
+                    Suspended _ _ retry -> do
+                        (updated, resumed, _) <- retry (Atomic.store locked (boolean False))
+                        if cursor resumed Prelude.== At 2 && runState resumed Prelude.== Running
+                            && instructionsRun resumed Prelude.== 3
+                            then pure () else error "Successful swap must advance one instruction"
+                        finished <- advance 20 0 waitingProgram resumed
+                        case finished of
+                            Completed final | Just value <- result final,
+                                instructionsRun final Prelude.== 4 ->
+                                    let (_, previous) = Atomic.swap updated (boolean False)
+                                    in pure [asInt value == 7, previous == boolean True]
+                            _ -> error "Waiting must preserve the outer local"
+                    _ -> error "A woken process must retry its parked instruction"
+            _ -> error "Expected an atomic scheduling point"
+    if all (Prelude.== Proved) setup && map snd paths Prelude.== [[Proved, Proved]]
+        then pure () else fail (show (setup, paths))
+
+symbolicWait :: IO ()
+symbolicWait = do
+    (setup, paths) <- checkTraces Nothing $ do
+        flag <- onPath Atomic.newAtomicBool
+        value <- onPath newIntToken
+        let initial = Atomic.store flag (Atomic.fromPredicate (value == 0))
+        (_, returned) <- runProgram 4 waitingProgram initial (start 0 [])
+        pure [asInt returned == 7 .&&. value /= 0]
+    if all (Prelude.== Proved) setup && map snd paths Prelude.== [[Proved], [WaitingStalled]]
+        then pure () else fail (show (setup, paths))

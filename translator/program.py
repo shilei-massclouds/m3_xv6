@@ -36,7 +36,7 @@ def signature(section):
         raise section.header.error("invalid method signature")
     name, parameters, result = match.groups()
     params = []
-    names = {"self"}
+    names = {"self", "current"}
     for parameter in parameters.split(",") if parameters.strip() else []:
         match = re.fullmatch(rf"\s*([a-z][A-Za-z0-9_]*)\s*:\s*({IDENTIFIER})\s*", parameter)
         if not match or match[1] in names or match[2] not in VALUES:
@@ -148,6 +148,8 @@ class Compiler:
         if kind == "integer":
             return "Int", value
         if kind == "name":
+            if value == "current":
+                raise line.error("current is the reserved execution context for swap_until")
             if value in {"True", "False"}:
                 return "Bool", f"(Atomic.boolean {value})"
             if value in env:
@@ -207,8 +209,10 @@ class Compiler:
     def pack(self, token, code):
         return "VUnit" if token == "Unit" else f"({VALUES[token][0]} {code})"
 
-    def shared(self, line, operation, body):
-        self.emit(f"Shared {quoted(f'{line.path.name}:{line.number}:{operation}')} (\\shared frame -> {body})")
+    def shared(self, line, operation, body, controlled=False):
+        instruction = "SharedControl" if controlled else "Shared"
+        point = f" {self.points.get(line, 0)}" if controlled else ""
+        self.emit(f"{instruction} {quoted(f'{line.path.name}:{line.number}:{operation}')}{point} (\\shared frame -> {body})")
 
     def call(self, expr, env, receiver, line, destination=None, hop=False, result_type=None):
         if expr.kind != "call":
@@ -221,23 +225,35 @@ class Compiler:
             name = callee.value
         else:
             raise line.error("expected a method on the receiver")
-        values = [self.expression(arg, env, receiver, line)[:2] for arg in args]
         if target and target not in self.receivers and self.field_type(target, line) == "AtomicBool":
-            if hop or name not in {"swap", "store"} or [token for token, _ in values] != ["Bool"]:
-                raise line.error("AtomicBool supports swap(Bool) and store(Bool)")
+            expected_count = {"swap": 1, "store": 1, "swap_until": 3, "store_notify": 1}.get(name)
+            if hop or expected_count is None or len(args) != expected_count:
+                raise line.error("expected swap(Bool), store(Bool), swap_until(Bool, Bool, current), or store_notify(Bool)")
+            if name == "swap_until":
+                if args[-1] != Expr("name", "current"):
+                    raise line.error("swap_until requires current as its third argument")
+                args = args[:-1]
+            values = [self.expression(arg, env, receiver, line)[:2] for arg in args]
+            if any(token != "Bool" for token, _ in values):
+                raise line.error("AtomicBool value arguments must be Bool")
             token = "Bool" if name == "swap" else "Unit"
             if destination and token == "Unit":
-                raise line.error("store does not return a value")
+                raise line.error(f"{name} does not return a value")
             flag = self.access(target)
             code = values[0][1]
             if name == "swap":
                 updated = self.update(target, "updatedFlag")
                 frame = f"bind {quoted(destination)} (VBool previous) frame" if destination else "frame"
                 body = f"let (updatedFlag, previous) = Atomic.swap {flag} {code} in ({updated}, {frame})"
-            else:
+            elif name == "store":
                 body = f"({self.update(target, f'(Atomic.store {flag} {code})')}, frame)"
-            self.shared(line, name, body)
+            else:
+                call = (f"Atomic.swapUntil {flag} {code} {values[1][1]} current" if name == "swap_until"
+                        else f"Atomic.storeNotify {flag} {code}")
+                body = f"let (updatedFlag, effect) = {call} in ({self.update(target, 'updatedFlag')}, frame, effect)"
+            self.shared(line, name, body, controlled=name in {"swap_until", "store_notify"})
             return token
+        values = [self.expression(arg, env, receiver, line)[:2] for arg in args]
         if (target, name) not in self.methods:
             raise line.error(f"unknown method: {'.'.join((*target, name))}")
         method, label = self.methods[target, name]
@@ -293,8 +309,8 @@ class Compiler:
                 assignment = re.fullmatch(r"(self(?:\.[a-z][A-Za-z0-9_]*)+)\s*=\s*(.+)", line.text)
                 if match:
                     name, rhs = match.groups()
-                    if name == "self":
-                        raise line.error("self is reserved")
+                    if name in {"self", "current"}:
+                        raise line.error(f"{name} is reserved")
                     key = f"local_{line.path.stem}_{line.number}_{name}"
                     expr = expression(line, rhs)
                     if expr.kind == "call":

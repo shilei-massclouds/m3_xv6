@@ -19,7 +19,7 @@ import System.Exit (die, exitFailure)
 import System.IO (hClose, hPutStr, openTempFile)
 import System.IO.Error (tryIOError)
 import Text.Read (readMaybe)
-import Verification.Paths (Paths, checkTraces, chooseStep, onPath, stopAtLimit)
+import Verification.Paths (Paths, checkTraces, chooseStep, onPath, stopAtLimit, stopWaiting)
 import qualified Verification.Steps as VM
 
 ${global_record}
@@ -38,7 +38,7 @@ ${get_slots}
 setProc :: ProcSlot -> ${process_type} -> Global -> Global
 ${set_slots}
 
-data Pending = Pending ProcSlot String (${shared_type} -> (${shared_type}, VM.Machine))
+data Pending = Pending ProcSlot String (${shared_type} -> Paths (${shared_type}, VM.Machine, VM.Notification))
 
 allSlots :: [ProcSlot]
 allSlots = ${all_slots}
@@ -52,17 +52,30 @@ prepare maxSteps slot global = do
         otherSteps = executedSteps global - VM.instructionsRun current.machine
     progress <- VM.advance maxSteps otherSteps current.steps current.machine
     case progress of
+        VM.Blocked _ -> pure (global, [])
         VM.Completed nextMachine -> pure (setProc slot (current {machine = nextMachine}) global, [])
         VM.Suspended label nextMachine access ->
             pure (setProc slot (current {machine = nextMachine}) global, [Pending slot label access])
+
+wakeBusy :: Global -> Global
+wakeBusy global = foldr wakeProc global allSlots
+  where
+    wakeProc slot updated =
+        let proc = getProc slot updated
+        in setProc slot (proc {machine = VM.wake proc.machine}) updated
+
+commit :: Pending -> Global -> Paths Global
+commit (Pending slot _ access) global = do
+    (updated, nextMachine, notification) <- access global.${shared_field}
+    let proc = getProc slot global
+        afterAccess = setProc slot (proc {machine = nextMachine}) (global {${shared_field} = updated})
+    pure (if notification Prelude.== VM.Broadcast then wakeBusy afterAccess else afterAccess)
 
 schedule :: [ProcSlot] -> Global -> Paths Global
 schedule = scheduleWithLimit VM.defaultMaxSteps
 
 scheduleWithLimit :: Int -> [ProcSlot] -> Global -> Paths Global
-scheduleWithLimit maxSteps slots initial = do
-    (global, pending) <- prepareAll slots initial
-    explore global pending
+scheduleWithLimit maxSteps slots = explore
   where
     prepareAll [] global = pure (global, [])
     prepareAll (slot : rest) global = do
@@ -70,19 +83,16 @@ scheduleWithLimit maxSteps slots initial = do
         (ready, others) <- prepareAll rest updated
         pure (ready, this ++ others)
 
-    explore global [] = pure global
-    explore global pending
-        | executedSteps global Prelude.>= maxSteps = stopAtLimit maxSteps
-        | otherwise = chooseStep (turns [] pending)
-      where
-        turns _ [] = []
-        turns earlier (this@(Pending slot label access) : later) =
-            (show slot ++ ":" ++ label, do
-                let (updated, nextMachine) = access global.${shared_field}
-                    current = getProc slot global
-                    afterAccess = setProc slot (current {machine = nextMachine}) (global {${shared_field} = updated})
-                (ready, next) <- prepare maxSteps slot afterAccess
-                explore ready (earlier ++ next ++ later)) : turns (earlier ++ [this]) later
+    explore initial = do
+        (global, pending) <- prepareAll slots initial
+        if all (\slot -> VM.cursor (getProc slot global).machine Prelude.== VM.Done) slots
+            then pure global
+            else case pending of
+                [] -> stopWaiting
+                _ | executedSteps global Prelude.>= maxSteps -> stopAtLimit maxSteps
+                  | otherwise -> chooseStep
+                        [(show slot ++ ":" ++ label, commit access global >>= explore)
+                        | access@(Pending slot label _) <- pending]
 
 verification :: Paths [Predicate]
 verification = verificationWithLimit VM.defaultMaxSteps
@@ -119,10 +129,12 @@ verify maxSteps replay = do
         failed = [(trace, model) | (trace, results) <- paths,
                                   model : _ <- [[counterexample | Refuted counterexample <- results]]]
         incomplete = length [() | (_, results) <- paths, StepLimitReached _ <- results]
-        inconclusive = length paths - passed - length failed - incomplete
+        stalled = [trace | (trace, results) <- paths, WaitingStalled `elem` results]
+        inconclusive = length paths - passed - length failed - incomplete - length stalled
         setupFailures = filter (Prelude./= Proved) setup
     putStrLn ("Paths: " ++ show (length paths) ++ " checked, " ++ show passed ++ " proved, "
         ++ show (length failed) ++ " refuted, " ++ show incomplete ++ " incomplete, "
+        ++ show (length stalled) ++ " stalled, "
         ++ show inconclusive ++ " inconclusive (step limit " ++ show maxSteps ++ ").")
     case failed of
         (trace, model) : _ -> do
@@ -131,7 +143,13 @@ verify maxSteps replay = do
             putStrLn ("Counterexample inputs (solver model): " ++ show model)
             path <- saveReplay trace
             putStrLn ("Replay: make run MAX_STEPS=" ++ show maxSteps ++ " REPLAY_FILE='" ++ path ++ "'")
-        [] -> pure ()
+        [] -> case stalled of
+            trace : _ -> do
+                putStrLn "Waiting stalled: unfinished processes are BusyCheck; no Running process can continue."
+                mapM_ (putStrLn . ("  " ++)) (formatTrace trace)
+                path <- saveReplay trace
+                putStrLn ("Replay: make run MAX_STEPS=" ++ show maxSteps ++ " REPLAY_FILE='" ++ path ++ "'")
+            [] -> pure ()
     unless (null setupFailures) (putStrLn ("Setup or IF guard checks failed: " ++ show setupFailures))
     pure (not (null paths) && null setupFailures && passed Prelude.== length paths)
 

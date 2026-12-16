@@ -1,7 +1,7 @@
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 
 module Verification.Paths
-    ( Paths, Choice, branch, chooseStep, forPaths, forSelectedPath, onPath, checkTraces, stopAtLimit
+    ( Paths, Choice, branch, chooseStep, forPaths, forSelectedPath, onPath, checkTraces, stopAtLimit, stopWaiting
     ) where
 
 import Control.Monad.Trans.Cont (ContT(..))
@@ -10,7 +10,7 @@ import Control.Monad.Trans.State.Strict (StateT(..))
 import Data.List (groupBy)
 import qualified Data.SBV as SBV
 import Primitives.IntToken.Internal
-    (Predicate(..), Proof, ProofResult, checkLabeledProof, ensure, underPath, withProofLabel, recordStepLimit)
+    (Predicate(..), Proof, ProofResult(..), checkLabeledProof, ensure, underPath, withProofLabel, recordStopped)
 
 type Choice = (Int, Int)
 
@@ -42,10 +42,16 @@ branch point (Predicate condition guard) yes no = do
 
 -- Terminate this path without executing the caller's postconditions.
 stopAtLimit :: Int -> Paths result
-stopAtLimit limit = Paths $ StateT $ \(Trace remaining trace) -> ContT $ \_ ->
+stopAtLimit limit = stopPath (StepLimitReached limit) "Replay extends beyond the step limit; increase MAX_STEPS"
+
+stopWaiting :: Paths result
+stopWaiting = stopPath WaitingStalled "Replay has unused decisions after waiting stalled"
+
+stopPath :: ProofResult -> String -> Paths result
+stopPath result message = Paths $ StateT $ \(Trace remaining trace) -> ContT $ \_ ->
     case remaining of
-        Just (_ : _) -> error "Replay extends beyond the step limit; increase MAX_STEPS"
-        _ -> recordStepLimit (unwords (reverse trace)) limit
+        Just (_ : _) -> error message
+        _ -> recordStopped (unwords (reverse trace)) result
 
 branchName :: Choice -> String
 branchName (point, arm) = "P" ++ show point ++ "B" ++ show arm

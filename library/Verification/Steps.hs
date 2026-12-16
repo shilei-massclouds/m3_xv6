@@ -1,16 +1,21 @@
 module Verification.Steps
-    ( Cursor(..), Value(..), Frame(..), Machine(..), Step(..), Progress(..)
+    ( Cursor(..), RunState(..), Notification(..), Value(..), Frame(..), Machine(..), Step(..), Progress(..)
     , defaultMaxSteps, start, bind, get, asInt, asString, asBool, asID
-    , advance, runProgram
+    , advance, runProgram, wake
     ) where
 
 import Primitives.AtomicBool (BoolToken)
 import Primitives.ID (ID)
 import Primitives.IntToken (IntToken, Predicate)
 import Primitives.StringToken (StringToken)
-import Verification.Paths (Paths, branch, stopAtLimit)
+import Verification.Control (Effect(..))
+import Verification.Paths (Paths, branch, stopAtLimit, stopWaiting)
 
 data Cursor = At Int | Done deriving (Eq, Show)
+
+data RunState = Running | BusyCheck deriving (Eq, Show)
+
+data Notification = Quiet | Broadcast deriving (Eq, Show)
 
 data Value = VInt IntToken | VString StringToken | VBool BoolToken | VID ID | VUnit
 
@@ -24,6 +29,7 @@ data Frame = Frame
 
 data Machine = Machine
     { cursor :: Cursor
+    , runState :: RunState
     , frames :: [Frame]
     , instructionsRun :: !Int
     , result :: Maybe Value
@@ -33,6 +39,7 @@ data Machine = Machine
 data Step shared
     = Local (Frame -> Frame)
     | Shared String (shared -> Frame -> (shared, Frame))
+    | SharedControl String Int (shared -> Frame -> (shared, Frame, Effect))
     | Branch Int (Frame -> Predicate) Int Int
     | Call Int [(String, Frame -> Value)] (Maybe String)
     | Return (Frame -> Value)
@@ -41,13 +48,19 @@ data Step shared
 
 data Progress shared
     = Completed Machine
-    | Suspended String Machine (shared -> (shared, Machine))
+    | Blocked Machine
+    | Suspended String Machine (shared -> Paths (shared, Machine, Notification))
 
 defaultMaxSteps :: Int
 defaultMaxSteps = 48
 
 start :: Int -> [(String, Value)] -> Machine
-start address bindings = Machine (At address) [Frame bindings Nothing Nothing] 0 Nothing
+start address bindings = Machine (At address) Running [Frame bindings Nothing Nothing] 0 Nothing
+
+wake :: Machine -> Machine
+wake machine = case cursor machine of
+    Done -> machine
+    At _ -> machine {runState = Running}
 
 bind :: String -> Value -> Frame -> Frame
 bind name value frame = frame {locals = (name, value) : filter ((/= name) . fst) (locals frame)}
@@ -75,6 +88,7 @@ advance :: Int -> Int -> [Step shared] -> Machine -> Paths (Progress shared)
 advance limit otherSteps program machine = case cursor machine of
     Done -> pure (Completed machine)
     At pc
+        | runState machine == BusyCheck -> pure (Blocked machine)
         | instructionsRun machine + otherSteps >= limit -> stopAtLimit limit
         | otherwise -> case frames machine of
             [] -> error "Running pc without a call frame"
@@ -91,7 +105,16 @@ advance limit otherSteps program machine = case cursor machine of
         Local update -> continue (tick (pc + 1) (update frame : callers))
         Shared label access -> pure $ Suspended label machine $ \shared ->
             let (updated, nextFrame) = access shared frame
-            in (updated, tick (pc + 1) (nextFrame : callers))
+            in pure (updated, tick (pc + 1) (nextFrame : callers), Quiet)
+        SharedControl label point access -> pure $ Suspended label machine $ \shared ->
+            let (updated, nextFrame, effect) = access shared frame
+                successful = tick (pc + 1) (nextFrame : callers)
+                waiting = (tick pc (nextFrame : callers)) {runState = BusyCheck}
+            in case effect of
+                NotifyAll -> pure (updated, successful, Broadcast)
+                Await condition -> branch point condition
+                    (pure (updated, successful, Quiet))
+                    (pure (updated, waiting, Quiet))
         Branch point condition yes no ->
             branch point (condition frame)
                 (continue (tick yes (frame : callers)))
@@ -123,6 +146,7 @@ runProgram limit program shared machine = do
         Completed final -> case result final of
             Just value -> pure (shared, value)
             Nothing -> error "Completed method has no result"
-        Suspended _ _ access ->
-            let (updated, rest) = access shared
-            in runProgram limit program updated rest
+        Blocked _ -> stopWaiting
+        Suspended _ _ access -> do
+            (updated, rest, notification) <- access shared
+            runProgram limit program updated (if notification == Broadcast then wake rest else rest)

@@ -3,11 +3,13 @@ module Primitives.AtomicBoolSpec (testCases) where
 import Prelude hiding ((==), (/=))
 import Primitives.AtomicBool
 import Primitives.IntToken
+import Verification.Control (Effect(..), current)
 
 testCases :: [(String, IO ())]
 testCases =
     [ ("swap returns the old value and store preserves identity", runProof transitions)
     , ("symbolic booleans remain symbolic", runProof symbolicValue)
+    , ("swap_until compares the old value and store_notify broadcasts", runProof waitingEffects)
     ]
 
 transitions :: Proof ()
@@ -31,3 +33,24 @@ symbolicValue = do
     let condition = fromPredicate (inputValue == 0)
         (_, observed) = swap (store flag condition) (boolean False)
     ensure (observed == condition)
+
+waitingEffects :: Proof ()
+waitingEffects = do
+    original <- newAtomicBool
+    inputValue <- newIntToken
+    let expected = fromPredicate (inputValue == 0)
+        (locked, success) = swapUntil original (boolean True) expected current
+        (_, failed) = swapUntil locked (boolean True) (boolean False) current
+        (cleared, notification) = storeNotify locked (boolean False)
+        (_, observed) = swap cleared (boolean True)
+    case success of
+        Await condition -> ensure (fromPredicate condition == fromPredicate (inputValue /= 0))
+        _ -> error "swap_until should test its completion condition"
+    case failed of
+        Await condition -> ensure (fromPredicate condition == boolean False)
+        _ -> error "swap_until should wait after a failed attempt"
+    case notification of
+        NotifyAll -> pure ()
+        _ -> error "store_notify must broadcast"
+    ensure (observed == boolean False)
+    ensure (atomicBoolID cleared == atomicBoolID original)

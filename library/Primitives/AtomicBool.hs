@@ -1,12 +1,13 @@
 module Primitives.AtomicBool
     ( AtomicBool, BoolToken, boolean, fromPredicate, asPredicate
-    , newAtomicBool, atomicBoolID, swap, store
+    , newAtomicBool, atomicBoolID, swap, store, swapUntil, storeNotify
     ) where
 
 import Prelude hiding ((==), (/=))
 import qualified Data.SBV as SBV
 import Primitives.ID (ID, newID)
 import Primitives.IntToken.Internal (Predicate(..), Proof, TokenEquality(..))
+import Verification.Control (Current, Effect(..), await)
 
 newtype BoolToken = BoolToken Predicate
 
@@ -39,3 +40,12 @@ swap (AtomicBool identity previous) value = (AtomicBool identity value, previous
 
 store :: AtomicBool -> BoolToken -> AtomicBool
 store (AtomicBool identity _) = AtomicBool identity
+
+-- A failed attempt still commits its swap, then parks the current instruction.
+swapUntil :: AtomicBool -> BoolToken -> BoolToken -> Current -> (AtomicBool, Effect)
+swapUntil flag value expected context =
+    let (updated, previous) = swap flag value
+    in (updated, await context (previous == expected))
+
+storeNotify :: AtomicBool -> BoolToken -> (AtomicBool, Effect)
+storeNotify flag value = (store flag value, NotifyAll)
