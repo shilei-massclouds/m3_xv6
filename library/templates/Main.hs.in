@@ -12,8 +12,11 @@ import Primitives.ID (ID, newID)
 import Primitives.IntToken
 import qualified Primitives.StringToken as Strings
 import ${process_type} (Cursor(..), CursorUpdate(..), Local(..), ${process_type}(..), lookupStep, new${process_type})
+import System.Directory (createDirectoryIfMissing)
 import System.Environment (getArgs)
 import System.Exit (die, exitFailure)
+import System.IO (hClose, hPutStr, openTempFile)
+import System.IO.Error (tryIOError)
 import Verification.Paths (Paths, checkTraces, chooseStep, onPath)
 import Verification.Steps (Progress(..), Steps, nextStep)
 
@@ -114,6 +117,14 @@ formatTrace trace =
     , prefix `isPrefixOf` token
     ]
 
+saveReplay :: String -> IO FilePath
+saveReplay trace = do
+    createDirectoryIfMissing True "build/replays"
+    (path, handle) <- openTempFile "build/replays" "counterexample.replay"
+    hPutStr handle (unlines (words trace))
+    hClose handle
+    pure path
+
 verify :: Maybe [String] -> IO Bool
 verify replay = do
     (setup, paths) <- checkTraces replay verification
@@ -129,7 +140,8 @@ verify replay = do
             putStrLn "Counterexample interleaving (shared accesses):"
             mapM_ (putStrLn . ("  " ++)) (formatTrace trace)
             putStrLn ("Counterexample inputs (solver model): " ++ show model)
-            putStrLn ("Replay: make run REPLAY='" ++ trace ++ "'")
+            path <- saveReplay trace
+            putStrLn ("Replay: make run REPLAY_FILE='" ++ path ++ "'")
         [] -> pure ()
     unless (null setupFailures) (putStrLn ("Setup or IF guard checks failed: " ++ show setupFailures))
     pure (not (null paths) && null setupFailures && passed Prelude.== length paths)
@@ -140,6 +152,11 @@ main = do
     replay <- case arguments of
         [] -> pure Nothing
         ["--replay", trace] -> pure (Just (words trace))
-        _ -> die "usage: int-token-proof [--replay 'DECISION ...']"
+        ["--replay-file", path] -> do
+            result <- tryIOError (readFile path)
+            case result of
+                Left err -> die ("Cannot read replay file: " ++ show err)
+                Right trace -> pure (Just (words trace))
+        _ -> die "usage: int-token-proof [--replay-file FILE | --replay 'DECISION ...']"
     proved <- verify replay
     unless proved exitFailure

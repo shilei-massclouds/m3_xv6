@@ -15,7 +15,7 @@ executable int-token-proof
     hs-source-dirs: build/generated
     main-is: Main.hs
     other-modules: File, Proc
-    build-depends: base >= 4.16 && < 5, int-token-proof
+    build-depends: base >= 4.16 && < 5, directory >= 1.3 && < 1.4, int-token-proof
     default-language: Haskell2010
     ghc-options: -Wall
 
@@ -24,7 +24,7 @@ test-suite schedule-tests
     hs-source-dirs: translator/test, build/translator-test/schedule
     main-is: ScheduleSpec.hs
     other-modules: Main, Mailbox, Worker
-    build-depends: base >= 4.16 && < 5, int-token-proof
+    build-depends: base >= 4.16 && < 5, directory >= 1.3 && < 1.4, int-token-proof
     default-language: Haskell2010
     ghc-options: -Wall -main-is ScheduleSpec
 
@@ -33,7 +33,7 @@ test-suite file-tests
     hs-source-dirs: translator/test, build/generated
     main-is: FileSpec.hs
     other-modules: File, Main, Proc
-    build-depends: base >= 4.16 && < 5, int-token-proof
+    build-depends: base >= 4.16 && < 5, directory >= 1.3 && < 1.4, int-token-proof
     default-language: Haskell2010
     ghc-options: -Wall -main-is FileSpec
 

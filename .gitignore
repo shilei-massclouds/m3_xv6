@@ -6,4 +6,5 @@
 /build/dist-newstyle/
 /build/generated/
 /build/translator-test/
+/build/replays/
 /translator/__pycache__/

@@ -41,12 +41,26 @@ Proc1: self.offset = new_offset  (file.spec:13)
 ```
 
 The display uses the spec text embedded at translation time and omits pure local
-operations and branch decisions. It also prints a solver model and a
-`make run REPLAY='…'` command, which checks just that path. Trace tokens such as `P1B2` select
-the false arm of decision point 1 (branch 1 is true); tokens such as
-`Proc0:file.spec:9:read-content` select the next shared access. The translator
-does not emit separate per-path modules; `make clean` removes old generated
-modules from previous versions.
+operations and branch decisions. It also prints a solver model and saves the
+complete path to a new file under `build/replays/`, with one decision per line.
+It prints a short command to check just that path:
+
+```text
+Replay: make run REPLAY_FILE='build/replays/counterexample12345-0.replay'
+```
+
+Each counterexample gets a unique filename, so later runs preserve earlier
+replays. These files are ignored by Git and retained by `make clean`.
+Replay fixes the branch choices and shared-access order; the solver still checks
+the path symbolically and may produce different counterexample input values.
+The inline `make run REPLAY='…'` form remains available. Use either `REPLAY_FILE`
+or `REPLAY`, not both. When invoking the executable directly, use
+`--replay-file FILE` or `--replay 'DECISION ...'`.
+
+Trace tokens such as `P1B2` select the false arm of decision point 1 (branch 1 is
+true); tokens such as `Proc0:file.spec:9:read-content` select the next shared
+access. The translator does not emit separate per-path modules; `make clean`
+removes old generated modules from previous versions.
 
 `make test CASE=Schedule` checks nested branches, mixed verification results,
 process selection, completion, and preservation of object identities and
