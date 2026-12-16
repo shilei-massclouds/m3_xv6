@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from dataclasses import dataclass
@@ -464,11 +465,18 @@ def main_source(path, models, template):
     assignments = ", ".join(["id = identity", *(f"{field.name} = initial_{field.name}" for field in globals_)])
     get_slots = "\n".join(f"getProc {slot} global = global.{name}" for name, slot in slots.items())
     set_slots = "\n".join(f"setProc {slot} proc global = global {{{name} = proc}}" for name, slot in slots.items())
+    trace_statements = ",\n      ".join(
+        f"({json.dumps(f'{slot}:{line.path.name}:{line.number}:')}, "
+        f"{json.dumps(f'{slot}: {line.text}  ({line.path.name}:{line.number})', ensure_ascii=False)})"
+        for slot in slots.values()
+        for method in models[shared[0].type_name].methods
+        for line in method.body)
     body = main_body(blocks[1], processes, slots)
     main = template.substitute(shared_type=shared[0].type_name, shared_field=shared[0].name,
                                process_type=process_type, global_record=record("Global", members),
                                initializers=initializers, assignments=assignments, slots=" | ".join(slots.values()),
-                               get_slots=get_slots, set_slots=set_slots, body=body)
+                               get_slots=get_slots, set_slots=set_slots,
+                               trace_statements=trace_statements, body=body)
     return main, shared[0]
 
 

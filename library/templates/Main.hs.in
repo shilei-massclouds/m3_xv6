@@ -6,6 +6,7 @@ module Main where
 import Prelude hiding ((==), (/=), (<), (<=), (>), (>=), id)
 import qualified Prelude
 import Control.Monad (unless)
+import Data.List (isPrefixOf)
 import ${shared_type} (${shared_type}(..), new${shared_type})
 import Primitives.ID (ID, newID)
 import Primitives.IntToken
@@ -100,6 +101,19 @@ verification :: Paths [Predicate]
 verification = do
 ${body}
 
+traceStatements :: [(String, String)]
+traceStatements =
+    [ ${trace_statements}
+    ]
+
+formatTrace :: String -> [String]
+formatTrace trace =
+    [ statement
+    | token <- words trace
+    , (prefix, statement) <- traceStatements
+    , prefix `isPrefixOf` token
+    ]
+
 verify :: Maybe [String] -> IO Bool
 verify replay = do
     (setup, paths) <- checkTraces replay verification
@@ -112,7 +126,9 @@ verify replay = do
         ++ show (length failed) ++ " refuted, " ++ show inconclusive ++ " inconclusive.")
     case failed of
         (trace, model) : _ -> do
-            putStrLn ("Counterexample: " ++ show model)
+            putStrLn "Counterexample interleaving (shared accesses):"
+            mapM_ (putStrLn . ("  " ++)) (formatTrace trace)
+            putStrLn ("Counterexample inputs (solver model): " ++ show model)
             putStrLn ("Replay: make run REPLAY='" ++ trace ++ "'")
         [] -> pure ()
     unless (null setupFailures) (putStrLn ("Setup or IF guard checks failed: " ++ show setupFailures))

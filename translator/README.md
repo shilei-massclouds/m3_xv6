@@ -26,8 +26,23 @@ statements, `IF` decisions, and method returns do not add scheduling points.
 `IF` still explores its true and false arms under separate symbolic constraints.
 
 `make run` compiles one verifier, then enumerates schedules in that executable.
-It prints a solver model and a `make run REPLAY='…'` command for the first
-counterexample, which checks just that path. Trace tokens such as `P1B2` select
+For each path, it asks the solver whether the assumptions and path conditions
+can hold while the postcondition is false. An unsatisfiable query proves that
+path; a satisfiable query supplies concrete counterexample inputs. These inputs
+are a witness to failed verification, not samples used to establish a proof.
+For the first counterexample, it prints the shared accesses as one spec statement
+per line, prefixed with the process name and followed by the source location:
+
+```text
+Proc0: let offset = self.offset  (file.spec:10)
+Proc1: let offset = self.offset  (file.spec:10)
+Proc0: self.offset = new_offset  (file.spec:13)
+Proc1: self.offset = new_offset  (file.spec:13)
+```
+
+The display uses the spec text embedded at translation time and omits pure local
+operations and branch decisions. It also prints a solver model and a
+`make run REPLAY='…'` command, which checks just that path. Trace tokens such as `P1B2` select
 the false arm of decision point 1 (branch 1 is true); tokens such as
 `Proc0:file.spec:9:read-content` select the next shared access. The translator
 does not emit separate per-path modules; `make clean` removes old generated
