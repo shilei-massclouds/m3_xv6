@@ -1,4 +1,4 @@
-# IntToken example and tests
+# Library tests
 
 The tests need GHC, `cabal`, and `z3` on `PATH`. Cabal resolves the Haskell
 dependencies; Z3 is a separate executable.
@@ -24,6 +24,7 @@ make -C translator list-tests               # List translator test cases
 ```
 
 The root Makefile calls `library/Makefile` and then `translator/Makefile`.
+Library tests run through the `library-tests` Cabal suite in `m3-xv6-proof.cabal`.
 Select `CASE` at the corresponding module's entry point; the root `make test`
 is the entry point for all tests. A library `CASE` selects an object, not an
 individual test such as `refinement`. Translator cases prepare their generated

@@ -11,10 +11,10 @@ REPLAY_ARGS = $(if $(strip $(REPLAY)),--replay "$$REPLAY") \
 all: build
 
 build: translate
-	$(CABAL) build --builddir="$(CABAL_BUILDDIR)" exe:int-token-proof
+	$(CABAL) build --builddir="$(CABAL_BUILDDIR)" exe:m3-xv6-proof
 
 run: translate
-	$(CABAL) run --builddir="$(CABAL_BUILDDIR)" int-token-proof $(if $(strip $(REPLAY_ARGS)),-- $(REPLAY_ARGS))
+	$(CABAL) run --builddir="$(CABAL_BUILDDIR)" m3-xv6-proof $(if $(strip $(REPLAY_ARGS)),-- $(REPLAY_ARGS))
 
 translate:
 	$(PYTHON) translator/translate.py fs build/generated

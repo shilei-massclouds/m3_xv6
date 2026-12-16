@@ -170,4 +170,4 @@ main = do
             case result of
                 Left err -> die ("Cannot read replay file: " ++ show err)
                 Right trace -> options limit (Just (words trace)) rest
-    options _ _ _ = die "usage: int-token-proof [--max-steps N] [--replay-file FILE | --replay 'DECISION ...']"
+    options _ _ _ = die "usage: m3-xv6-proof [--max-steps N] [--replay-file FILE | --replay 'DECISION ...']"

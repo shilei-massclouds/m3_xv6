@@ -9,6 +9,8 @@ The Haskell entry point template is `library/templates/Main.hs.in`.
 
 `make` (or `make build`) translates and compiles. `make run` also executes the
 verifier. Run `make translate` before invoking Cabal directly to build it.
+The Cabal package and verifier executable are both named `m3-xv6-proof`, with
+the package definition in `m3-xv6-proof.cabal`.
 
 ## Instructions and execution position
 
