@@ -19,10 +19,12 @@ main = do
     putStrLn "Passed: overwrite within the file"
     runProof extendPastEOF
     putStrLn "Passed: write past the end of the file"
+    runProof extendPastHole
+    putStrLn "Passed: write through a hole"
     runProof readPastEOF
     putStrLn "Passed: read past the end advances by bytes read"
     interleavings
-    putStrLn "Passed: shared write interleavings expose the expected counterexample"
+    putStrLn "Passed: shared write interleavings preserve the file invariant"
 
 emptyWrite :: Proof ()
 emptyWrite = do
@@ -66,6 +68,20 @@ extendPastEOF = do
         ensure (Strings.slice 0 2 updated.inode.content == Strings.slice 0 2 content)
         ensure (Strings.sliceFrom 2 updated.inode.content == bytes)
 
+extendPastHole :: Proof ()
+extendPastHole = do
+    initial <- File.newFile
+    bytes <- Strings.newStringToken
+    let content = initial.inode.content
+        file = initial {File.offset = 2}
+    checkWhen (content.len == 1 .&&. bytes.len == 1) (File.write (file, bytes)) $ \(updated, count) -> do
+        ensure (count == 1)
+        ensure (updated.offset == 3)
+        ensure (updated.inode.content.len == 3)
+        ensure (Strings.slice 0 1 updated.inode.content == Strings.slice 0 1 content)
+        ensure (Strings.slice 1 2 updated.inode.content == Strings.repeatByte 0 1)
+        ensure (Strings.slice 2 3 updated.inode.content == bytes)
+
 readPastEOF :: Proof ()
 readPastEOF = do
     initial <- File.newFile
@@ -86,5 +102,5 @@ interleavings = do
     let hasRefutation (_, results) = any isRefuted results
         isRefuted (Refuted _) = True
         isRefuted _ = False
-    if not (null paths) && all (Prelude.== Proved) setup && any hasRefutation paths
-        then pure () else fail ("Expected an observable File counterexample: " ++ show (setup, paths))
+    if not (null paths) && all (Prelude.== Proved) setup && not (any hasRefutation paths)
+        then pure () else fail ("Expected no File counterexample: " ++ show (setup, paths))

@@ -6,6 +6,7 @@ module Primitives.StringToken
     ( StringToken
     , StringEquality
     , newStringToken
+    , repeatByte
     , stringTokenID
     , (++)
     , stringLength
@@ -47,6 +48,17 @@ newStringToken = do
     size <- Int.symbolicInt Nothing ("string" Prelude.++ show sourceNumber Prelude.++ ".len")
     Int.assume (size Int.>= 0)
     pure (StringToken [Piece source 0 size] (SBV.literal True) (Just source))
+
+repeatByte :: Int -> IntToken -> StringToken
+repeatByte byte (IntToken size sizeGuard _) =
+    let lengthToken = IntToken size sizeGuard Nothing
+        upper = maxBoundToken 0 lengthToken
+    in StringToken [Piece (byteID byte) 0 upper] sizeGuard Nothing
+
+byteID :: Int -> ID
+byteID byte
+    | byte < 0 || byte > 255 = error "repeatByte expects a byte in the range 0..255"
+    | otherwise = ID (negate (toInteger byte + 2))
 
 infixr 5 ++
 

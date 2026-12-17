@@ -15,14 +15,17 @@ write(bytes: String, offset: Int) -> Int:
 
     let content = self.content
     IF offset > content.len:
-        RETURN -1
+        let pad_size = offset - content.len
+        let zeros = repeatByte(0, pad_size)
+        self.content = content ++ zeros
 
+    let padded_content = self.content
     let new_offset = offset + bytes.len
-    self.content = content[0:offset] ++ bytes ++ content[new_offset:]
+    self.content = padded_content[0:offset] ++ bytes ++ padded_content[new_offset:]
     let new_content = self.content
 
     ensures(
-        new_content == content[0:offset] ++ bytes ++ content[new_offset:]
+        new_content == padded_content[0:offset] ++ bytes ++ padded_content[new_offset:]
     )
 
     RETURN bytes.len

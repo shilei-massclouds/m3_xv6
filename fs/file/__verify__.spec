@@ -28,10 +28,20 @@ main():
 
     ensures(
         new_offset == old_offset + msg0.len + msg1.len &&
-        new_content[0:old_offset] == old_content[0:old_offset] &&
         new_content[new_offset:] == old_content[new_offset:] &&
         (
             new_content[old_offset:new_offset] == msg0 ++ msg1 ||
             new_content[old_offset:new_offset] == msg1 ++ msg0
         )
+    )
+
+    ensures_when(
+        msg0.len > 0 || msg1.len > 0,
+        new_content[0:old_offset] ==
+            old_content[0:old_offset] ++ repeatByte(0, old_offset - old_content.len)
+    )
+
+    ensures_when(
+        msg0.len == 0 && msg1.len == 0,
+        new_content[0:old_offset] == old_content[0:old_offset]
     )

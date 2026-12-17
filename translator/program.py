@@ -198,6 +198,16 @@ class Compiler:
                 expect(token, "Int")
             function = "slice" if len(bounds) == 2 else "sliceFrom"
             return "String", f"(Strings.{function} {' '.join(code for _, code in bounds)} {source})"
+        if kind == "call" and terms[0] == Expr("name", "repeatByte"):
+            _, *args = terms
+            if len(args) != 2 or args[0].kind != "integer":
+                raise line.error("repeatByte expects a literal byte and an integer length")
+            byte = int(args[0].value)
+            if not 0 <= byte <= 255:
+                raise line.error("repeatByte expects a byte in the range 0..255")
+            length_type, length = sub(args[1])
+            expect(length_type, "Int")
+            return "String", f"(Strings.repeatByte {byte} {length})"
         raise line.error("calls must be a separate statement or the complete right side of let")
 
     def expression(self, expr, env, receiver, line, allow_read=False):
@@ -211,7 +221,7 @@ class Compiler:
         return "VUnit" if token == "Unit" else f"({VALUES[token][0]} {code})"
 
     def bind_expression(self, expr, env, receiver, line, key):
-        if expr.kind == "call":
+        if expr.kind == "call" and expr.children[0] != Expr("name", "repeatByte"):
             return self.call(expr, env, receiver, line, key)
         token, code, reads = self.expression(expr, env, receiver, line, True)
         binding = f"bind {quoted(key)} {self.pack(token, code)} frame"

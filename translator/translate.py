@@ -15,7 +15,8 @@ from program import Compiler, TYPES, VALUES, signature
 
 CONSTRUCTORS = {"newInt": ("newIntToken", 0), "newIntAtLeast": ("newIntTokenAtLeast", 1),
                 "newIntInRange": ("newIntTokenInRange", 2),
-                "newString": ("Strings.newStringToken", 0), "newAtomicBool": ("Atomic.newAtomicBool", 0)}
+                "newString": ("Strings.newStringToken", 0), "repeatByte": ("Strings.repeatByte", 2),
+                "newAtomicBool": ("Atomic.newAtomicBool", 0)}
 OPERATORS = {"++": "Strings.++", "!=": "/="}
 ATOMIC_PRIMITIVES = {"IntToken", "StringToken", "AtomicBool", "BoolToken", "ID"}
 IMPORTS = """import Prelude hiding ((==), (/=), (<), (<=), (>), (>=), id)
