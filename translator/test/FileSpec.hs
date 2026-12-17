@@ -102,5 +102,7 @@ interleavings = do
     let hasRefutation (_, results) = any isRefuted results
         isRefuted (Refuted _) = True
         isRefuted _ = False
-    if not (null paths) && all (Prelude.== Proved) setup && not (any hasRefutation paths)
+        allProved (_, results) = all (Prelude.== Proved) results
+    if not (null paths) && all (Prelude.== Proved) setup && all allProved paths
+            && not (any hasRefutation paths)
         then pure () else fail ("Expected no File counterexample: " ++ show (setup, paths))

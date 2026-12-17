@@ -1,6 +1,6 @@
 CABAL ?= cabal
 CABAL_BUILDDIR ?= build/dist-newstyle
-CABAL_ARGS ?= --build-summary="$(abspath ../build/cabal-build.log)"
+CABAL_ARGS ?= --build-summary="$(abspath ../build/cabal-build-summary.log)" --build-log="$(abspath ../build/cabal-build.log)"
 
 export CASE
 

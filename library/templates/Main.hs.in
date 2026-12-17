@@ -46,12 +46,12 @@ allSlots :: [ProcSlot]
 allSlots = ${all_slots}
 
 executedSteps :: Global -> Int
-executedSteps global = sum [VM.instructionsRun (getProc slot global).machine | slot <- allSlots]
+executedSteps global = sum [VM.schedulerSteps (getProc slot global).machine | slot <- allSlots]
 
 prepare :: Int -> ProcSlot -> Global -> Paths (Global, [Pending])
 prepare maxSteps slot global = do
     let current = getProc slot global
-        otherSteps = executedSteps global - VM.instructionsRun current.machine
+        otherSteps = executedSteps global - VM.schedulerSteps current.machine
     progress <- VM.advance maxSteps otherSteps current.steps current.machine
     case progress of
         VM.Blocked _ -> pure (global, [])

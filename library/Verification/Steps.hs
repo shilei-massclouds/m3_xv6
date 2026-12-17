@@ -32,11 +32,12 @@ data Machine = Machine
     , runState :: RunState
     , frames :: [Frame]
     , instructionsRun :: !Int
+    , schedulerSteps :: !Int
     , result :: Maybe Value
     , savedEntryLocals :: Maybe [(String, Value)]
     }
 
--- A program is immutable. Each process owns its pc, frames and instruction count.
+-- A program is immutable. Each process owns its pc, frames and execution counters.
 data Step shared
     = Local (Frame -> Frame)
     | Shared String (Current -> shared -> Frame -> (shared, Frame))
@@ -59,7 +60,7 @@ defaultMaxSteps :: Int
 defaultMaxSteps = 48
 
 start :: Int -> [(String, Value)] -> Machine
-start address bindings = Machine (At address) Running [Frame bindings Nothing Nothing] 0 Nothing Nothing
+start address bindings = Machine (At address) Running [Frame bindings Nothing Nothing] 0 0 Nothing Nothing
 
 wake :: Machine -> Machine
 wake machine = case cursor machine of
@@ -98,7 +99,7 @@ advance limit otherSteps program machine = case cursor machine of
     Done -> pure (Completed machine)
     At pc
         | runState machine == BusyCheck -> pure (Blocked machine)
-        | instructionsRun machine + otherSteps >= limit -> stopAtLimit limit
+        | schedulerSteps machine + otherSteps >= limit -> stopAtLimit limit
         | otherwise -> case frames machine of
             [] -> error "Running pc without a call frame"
             frame : callers -> execute pc frame callers
@@ -108,20 +109,32 @@ advance limit otherSteps program machine = case cursor machine of
         _ -> error ("Invalid pc: " ++ show pc)
     continue updated = advance limit otherSteps program updated
     tick pc stack = machine
-        {cursor = At pc, frames = stack, instructionsRun = instructionsRun machine + 1}
+        { cursor = At pc
+        , frames = stack
+        , instructionsRun = instructionsRun machine + 1
+        , schedulerSteps = schedulerSteps machine + 1
+        }
     arguments frame = map (\(name, value) -> (name, value frame))
     atomic label target values resume = pure $ Suspended label machine $ \context shared -> do
         let entered = (start target values) {instructionsRun = instructionsRun machine + 1}
-        (updated, final, notification) <- drain context limit otherSteps program shared entered
+        (updated, final, notification) <- drain context limit 0 program shared entered
         let resumed = resume (returnedValue final)
-        pure (updated, resumed {instructionsRun = instructionsRun final}, notification)
+        pure (updated, resumed
+            { instructionsRun = instructionsRun final
+            , schedulerSteps = schedulerSteps machine + 1
+            }, notification)
     resumeCaller target destination caller rest value =
         tick target (maybe caller (\name -> bind name value caller) destination : rest)
     saveEntry frame updated = case savedEntryLocals updated of
         Nothing -> updated {savedEntryLocals = Just (locals frame)}
         Just _ -> updated
     finish frame value = saveEntry frame (machine
-        {cursor = Done, frames = [], instructionsRun = instructionsRun machine + 1, result = Just value})
+        { cursor = Done
+        , frames = []
+        , instructionsRun = instructionsRun machine + 1
+        , schedulerSteps = schedulerSteps machine + 1
+        , result = Just value
+        })
     execute pc frame callers = case instruction pc of
         Local update -> continue (tick (pc + 1) (update frame : callers))
         Shared label access -> pure $ Suspended label machine $ \context shared ->

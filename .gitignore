@@ -4,6 +4,8 @@
 /main
 /dist-newstyle/
 /build/dist-newstyle/
+/build/cabal-build.log
+/build/cabal-build-summary.log
 /build/generated/
 /build/translator-test/
 /build/replays/
