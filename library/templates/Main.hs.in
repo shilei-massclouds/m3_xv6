@@ -9,7 +9,7 @@ import Control.Monad (unless)
 import Data.Function (on)
 import Data.List (isPrefixOf, nubBy, stripPrefix)
 import ${shared_type} (${shared_type}(..), new${shared_type})
-import Primitives.ID (ID, newID)
+${shared_method_import}import Primitives.ID (ID, newID)
 import Primitives.IntToken
 import qualified Primitives.AtomicBool as Atomic
 import qualified Primitives.StringToken as Strings

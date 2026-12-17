@@ -10,7 +10,7 @@ from pathlib import Path
 from string import Template
 
 from syntax import Expr, IDENTIFIER, Line, Section, SpecError, expression, sections
-from program import Compiler, TYPES, VALUES
+from program import Compiler, TYPES, VALUES, signature
 
 
 CONSTRUCTORS = {"newInt": ("newIntToken", 0), "newIntInRange": ("newIntTokenInRange", 2),
@@ -287,8 +287,11 @@ def scheduled_targets(line, keyword, slots):
     return result
 
 
-def main_body(section, processes, slots):
+def main_body(section, processes, slots, shared, shared_model):
     process_props = {name: {prop.name for prop in spec.props} for name, spec in processes.items()}
+    shared_receiver = Expr("field", shared.name, (Expr("name", "global"),))
+    methods = {method.name: method for method in map(signature, shared_model.methods)}
+    calls_shared = False
     version = 0
     bindings = {"global": "global0"}
     local_versions = {}
@@ -302,10 +305,34 @@ def main_body(section, processes, slots):
             if not match or match[1] == "global":
                 raise line.error("expected a local binding with let")
             name, source = match.groups()
-            value = render(expression(line, source), line, bindings, process_props)
+            expr = expression(line, source)
             local_versions[name] = local_versions.get(name, 0) + 1
             generated = f"value{local_versions[name]}_{name}"
-            body.append(f"    let {generated} = {value}")
+            if expr.kind == "call" and expr.children[0].kind == "field":
+                callee, *args = expr.children
+                if callee.children != (shared_receiver,):
+                    raise line.error(f"expected a method on global.{shared.name}")
+                method = methods.get(callee.value)
+                if method is None:
+                    raise line.error(f"unknown method: global.{shared.name}.{callee.value}")
+                if len(args) != len(method.params):
+                    raise line.error(f"{method.name} expects {len(method.params)} arguments")
+                if method.result == "Unit":
+                    raise line.error("a void method does not return a value")
+                current = bindings["global"]
+                parameters = [f"{current}.{shared.name}",
+                              *(render(arg, line, bindings, process_props) for arg in args)]
+                argument = f"({', '.join(parameters)})" if args else parameters[0]
+                version += 1
+                receiver = f"receiver{version}"
+                updated = f"_global{version}"
+                body.append(f"    ({receiver}, {generated}) <- SharedObject.{method.name} {argument}")
+                body.append(f"    let {updated} = {current} {{{shared.name} = {receiver}}}")
+                bindings["global"] = updated
+                calls_shared = True
+            else:
+                value = render(expr, line, bindings, process_props)
+                body.append(f"    let {generated} = {value}")
             bindings[name] = generated
         elif text.startswith("START "):
             targets = scheduled_targets(line, "START", slots)
@@ -333,7 +360,7 @@ def main_body(section, processes, slots):
         else:
             raise line.error("unsupported statement in main()")
     body.append(f"    pure [{', '.join(assertions)}]")
-    return "\n".join(body)
+    return "\n".join(body), calls_shared
 
 
 def verification_sections(path):
@@ -390,8 +417,11 @@ def main_source(path, globals_, main_section, models, template):
         for spec in models.values()
         for method in (spec.methods if spec.entry is None else [spec.entry])
         for line in method.body)
-    body = main_body(main_section, processes, slots)
-    main = template.substitute(shared_type=shared[0].type_name, shared_field=shared[0].name,
+    shared_field = shared[0]
+    body, calls_shared = main_body(main_section, processes, slots, shared_field, models[shared_field.type_name])
+    shared_import = f"import qualified {shared_field.type_name} as SharedObject\n" if calls_shared else ""
+    main = template.substitute(shared_type=shared_field.type_name, shared_field=shared_field.name,
+                               shared_method_import=shared_import,
                                process_type=process_type, global_record=record("Global", members),
                                initializers=initializers, assignments=assignments, slots=" | ".join(slots.values()),
                                get_slots=get_slots, set_slots=set_slots,
@@ -400,7 +430,7 @@ def main_source(path, globals_, main_section, models, template):
                                all_slots="[" + ", ".join(slots.values()) + "]",
                                trace_statements=trace_statements, body=body,
                                replay_object=json.dumps(shlex.quote(str(path.parent)), ensure_ascii=False))
-    return main, shared[0], models[process_type]
+    return main, shared_field, models[process_type]
 
 
 def executable_package(output_dir, modules):

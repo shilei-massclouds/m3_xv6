@@ -221,6 +221,11 @@ entry can assign to its own properties, for example
 add a scheduling point; any shared accesses by the call still do. After JOIN,
 the main verifier sees the completed process's updated properties.
 
+In `main()`, `let result = global.object.method(...)` calls a value-returning
+method on the shared root object. The call runs sequentially outside the
+scheduled region and carries the updated object into subsequent statements.
+Method calls cannot be nested in other expressions.
+
 In `main()`, `ensures_when(condition, assertion)` checks the assertion only
 when the symbolic condition holds. A false condition skips only this assertion,
 without introducing a scheduling choice or discarding the path.

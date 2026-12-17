@@ -1,6 +1,13 @@
 props:
     contents: String = newString()
 
+replaceContents(message: String) -> Int:
+    self.contents = message
+    RETURN message.len
+
+snapshot() -> String:
+    RETURN self.contents
+
 deliver(message: String) -> Int:
     let previous = self.contents
     IF message.len == 0:

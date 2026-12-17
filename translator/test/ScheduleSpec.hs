@@ -13,7 +13,11 @@ import qualified Worker
 main :: IO ()
 main = do
     (_, paths) <- checkTraces Nothing Generated.verification
-    case ([() | (_, [Proved, Proved]) <- paths], [() | (_, [Refuted _, Proved]) <- paths]) of
+    let outcomes = [outcome | (_, [Proved, outcome, Proved]) <- paths]
+    if length outcomes /= length paths
+        then fail "Entry calls must preserve the returned value and updated receiver, and disabled assertions must pass."
+        else pure ()
+    case ([() | Proved <- outcomes], [() | Refuted _ <- outcomes]) of
         (_ : _, _ : _) -> pure ()
         _ -> fail "The unlocked Mailbox should refute some paths only for the enabled assertion."
     if any (isInfixOf "worker.spec:" . fst) paths

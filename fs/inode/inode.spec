@@ -28,3 +28,10 @@ write(bytes: String, offset: Int) -> Int:
     )
 
     RETURN bytes.len
+
+size() -> Int:
+    RETURN self.content.len
+
+read(offset: Int, size: Int) -> String:
+    let ret = self.content[offset: (offset + size)]
+    RETURN ret
