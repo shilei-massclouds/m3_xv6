@@ -1,5 +1,6 @@
 CABAL ?= cabal
 CABAL_BUILDDIR ?= build/dist-newstyle
+CABAL_ARGS ?= --build-summary="$(abspath ../build/cabal-build.log)"
 PYTHON ?= python3
 
 TEST_CASES := Schedule File SpinLock AtomicCalls
@@ -16,7 +17,7 @@ endif
 .PHONY: test list-tests prepare-Schedule prepare-File prepare-SpinLock prepare-AtomicCalls
 
 test: $(addprefix prepare-,$(SELECTED_CASES))
-	cd .. && $(CABAL) test --builddir="$(CABAL_BUILDDIR)" $(foreach name,$(SELECTED_CASES),$(SUITE_$(name))) --test-show-details=direct
+	cd .. && $(CABAL) $(CABAL_ARGS) test --builddir="$(CABAL_BUILDDIR)" $(foreach name,$(SELECTED_CASES),$(SUITE_$(name))) --test-show-details=direct
 
 prepare-Schedule:
 	cd .. && $(PYTHON) translator/translate.py translator/test/schedule build/translator-test/schedule

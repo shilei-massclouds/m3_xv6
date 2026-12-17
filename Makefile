@@ -1,5 +1,6 @@
 export CABAL ?= cabal
 export CABAL_BUILDDIR ?= build/dist-newstyle
+export CABAL_ARGS ?= --build-summary="$(abspath build/cabal-build.log)"
 export REPLAY REPLAY_FILE MAX_STEPS
 PYTHON ?= python3
 OBJ ?= fs/file
@@ -16,10 +17,10 @@ REPLAY_ARGS = $(if $(strip $(REPLAY)),--replay "$$REPLAY") \
 all: build
 
 build: translate
-	$(CABAL) build $(OBJ_CABAL_ARGS) exe:m3-xv6-proof
+	$(CABAL) $(CABAL_ARGS) build $(OBJ_CABAL_ARGS) exe:m3-xv6-proof
 
 run: translate
-	$(CABAL) run $(OBJ_CABAL_ARGS) exe:m3-xv6-proof $(if $(strip $(REPLAY_ARGS)),-- $(REPLAY_ARGS))
+	$(CABAL) $(CABAL_ARGS) run $(OBJ_CABAL_ARGS) exe:m3-xv6-proof $(if $(strip $(REPLAY_ARGS)),-- $(REPLAY_ARGS))
 
 translate:
 	$(PYTHON) translator/translate.py "$(OBJ)" "$(GENERATED_DIR)" --executable-package
