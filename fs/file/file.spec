@@ -2,7 +2,7 @@ import "../inode/inode.spec"
 
 props:
     inode: Inode = newInode()
-    offset: Int = newInt()
+    offset: Int = newIntAtLeast(0)
 
 write(bytes: String) -> Int:
     IF bytes.len == 0:
@@ -32,8 +32,11 @@ size() -> Int:
     let value = self.inode.size()
     RETURN value
 
-seek(offset: Int):
+seek(offset: Int) -> Int:
+    IF offset < 0:
+        RETURN -1
     self.offset = offset
+    RETURN offset
 
 tell() -> Int:
     RETURN self.offset

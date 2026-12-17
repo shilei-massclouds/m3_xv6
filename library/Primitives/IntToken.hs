@@ -4,6 +4,7 @@ module Primitives.IntToken
     , Proof
     , ProofResult(..)
     , newIntToken
+    , newIntTokenAtLeast
     , newIntTokenInRange
     , intTokenID
     , input

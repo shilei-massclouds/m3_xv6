@@ -121,6 +121,12 @@ newID = Proof $ State.state $ \proofState ->
 newIntToken :: Proof IntToken
 newIntToken = input "unnamed"
 
+newIntTokenAtLeast :: IntToken -> Proof IntToken
+newIntTokenAtLeast lower = do
+    value <- newIntToken
+    assume (value >= lower)
+    pure value
+
 newIntTokenInRange :: IntToken -> IntToken -> Proof IntToken
 newIntTokenInRange lower upper = do
     let Predicate ordered boundsGuard = lower < upper
