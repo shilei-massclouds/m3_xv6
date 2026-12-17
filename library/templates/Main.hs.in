@@ -20,6 +20,8 @@ import System.Exit (die, exitFailure)
 import System.IO (hClose, hPutStr, openTempFile)
 import System.IO.Error (tryIOError)
 import Text.Read (readMaybe)
+import Text.Printf (printf)
+import GHC.Clock (getMonotonicTimeNSec)
 import Verification.Paths (Paths, checkTraces, chooseStep, ${guard_import}onPath, stopAtLimit, stopWaiting)
 import qualified Verification.Control as Control
 import qualified Verification.Steps as VM
@@ -140,7 +142,10 @@ failureSite trace = case reverse (words trace) of
 
 verify :: Int -> Maybe [String] -> IO Bool
 verify maxSteps replay = do
+    started <- getMonotonicTimeNSec
     (setup, paths) <- checkTraces replay (verificationWithLimit maxSteps)
+    finished <- getMonotonicTimeNSec
+    let elapsed = fromIntegral (finished - started) / 1000000000 :: Double
     let passed = length [() | (_, results) <- paths, all (Prelude.== Proved) results]
         failed = [(trace, model) | (trace, results) <- paths,
                                   model : _ <- [[counterexample | Refuted counterexample <- results]]]
@@ -151,7 +156,8 @@ verify maxSteps replay = do
     putStrLn ("Paths: " ++ show (length paths) ++ " checked, " ++ show passed ++ " proved, "
         ++ show (length failed) ++ " refuted, " ++ show incomplete ++ " incomplete, "
         ++ show (length stalled) ++ " stalled, "
-        ++ show inconclusive ++ " inconclusive (step limit " ++ show maxSteps ++ ").")
+        ++ show inconclusive ++ " inconclusive (step limit " ++ show maxSteps ++ "). "
+        ++ "Elapsed: " ++ printf "%.3f" elapsed ++ "s.")
     case nubBy ((Prelude.==) `on` (failureSite . fst)) failed of
         counterexamples@(_ : _) -> mapM_ (\(trace, model) -> do
             putStrLn (failureSite trace)
