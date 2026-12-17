@@ -297,6 +297,33 @@ def main_body(section, processes, slots, shared, shared_model):
     local_versions = {}
     body = ["    global0 <- onPath newGlobal"]
     assertions = []
+
+    def emit_call(line, expr, destination=None):
+        nonlocal calls_shared, version
+        if expr.kind != "call" or expr.children[0].kind != "field":
+            raise line.error("expected a shared object method call")
+        callee, *args = expr.children
+        if callee.children != (shared_receiver,):
+            raise line.error(f"expected a method on global.{shared.name}")
+        method = methods.get(callee.value)
+        if method is None:
+            raise line.error(f"unknown method: global.{shared.name}.{callee.value}")
+        if len(args) != len(method.params):
+            raise line.error(f"{method.name} expects {len(method.params)} arguments")
+        if destination is not None and method.result == "Unit":
+            raise line.error("a void method does not return a value")
+        current = bindings["global"]
+        parameters = [f"{current}.{shared.name}",
+                      *(render(arg, line, bindings, process_props) for arg in args)]
+        argument = f"({', '.join(parameters)})" if args else parameters[0]
+        version += 1
+        receiver = f"receiver{version}"
+        updated = f"_global{version}"
+        body.append(f"    ({receiver}, {destination or '_'}) <- SharedObject.{method.name} {argument}")
+        body.append(f"    let {updated} = {current} {{{shared.name} = {receiver}}}")
+        bindings["global"] = updated
+        calls_shared = True
+
     lines = iter(section.flat_body())
     for line in lines:
         text = line.text
@@ -309,27 +336,7 @@ def main_body(section, processes, slots, shared, shared_model):
             local_versions[name] = local_versions.get(name, 0) + 1
             generated = f"value{local_versions[name]}_{name}"
             if expr.kind == "call" and expr.children[0].kind == "field":
-                callee, *args = expr.children
-                if callee.children != (shared_receiver,):
-                    raise line.error(f"expected a method on global.{shared.name}")
-                method = methods.get(callee.value)
-                if method is None:
-                    raise line.error(f"unknown method: global.{shared.name}.{callee.value}")
-                if len(args) != len(method.params):
-                    raise line.error(f"{method.name} expects {len(method.params)} arguments")
-                if method.result == "Unit":
-                    raise line.error("a void method does not return a value")
-                current = bindings["global"]
-                parameters = [f"{current}.{shared.name}",
-                              *(render(arg, line, bindings, process_props) for arg in args)]
-                argument = f"({', '.join(parameters)})" if args else parameters[0]
-                version += 1
-                receiver = f"receiver{version}"
-                updated = f"_global{version}"
-                body.append(f"    ({receiver}, {generated}) <- SharedObject.{method.name} {argument}")
-                body.append(f"    let {updated} = {current} {{{shared.name} = {receiver}}}")
-                bindings["global"] = updated
-                calls_shared = True
+                emit_call(line, expr, generated)
             else:
                 value = render(expr, line, bindings, process_props)
                 body.append(f"    let {generated} = {value}")
@@ -357,6 +364,8 @@ def main_body(section, processes, slots, shared, shared_model):
             assertion = f"assertion{line.number}"
             body.append(f"    let {assertion} = {result}")
             assertions.append(assertion)
+        elif re.match(r"global\s*\.", text):
+            emit_call(line, expression(line))
         else:
             raise line.error("unsupported statement in main()")
     body.append(f"    pure [{', '.join(assertions)}]")

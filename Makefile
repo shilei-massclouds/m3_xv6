@@ -2,7 +2,7 @@ export CABAL ?= cabal
 export CABAL_BUILDDIR ?= build/dist-newstyle
 export REPLAY REPLAY_FILE MAX_STEPS
 PYTHON ?= python3
-OBJ ?= fs/inode
+OBJ ?= fs/file
 OBJ_KEY := $(patsubst $(CURDIR)/%,%,$(abspath $(OBJ)))
 OBJ_OUTPUT := $(if $(filter /%,$(OBJ_KEY)),external$(OBJ_KEY),$(OBJ_KEY))
 GENERATED_DIR := build/generated/$(OBJ_OUTPUT)

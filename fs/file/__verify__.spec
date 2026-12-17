@@ -9,16 +9,21 @@ globals:
     proc1: Proc = newProc()
 
 main():
-    let old_content = global.file.content
-    let old_offset = global.file.offset
+    let old_offset = global.file.tell()
+    global.file.seek(0)
+    let old_size = global.file.size()
+    let old_content = global.file.read(old_size)
+    global.file.seek(old_offset)
     let msg0 = global.proc0.msg
     let msg1 = global.proc1.msg
 
     START global.proc0, global.proc1
     JOIN global.proc0, global.proc1
 
-    let new_content = global.file.content
-    let new_offset = global.file.offset
+    let new_offset = global.file.tell()
+    global.file.seek(0)
+    let new_size = global.file.size()
+    let new_content = global.file.read(new_size)
 
     ensures(
         new_offset == old_offset + msg0.len + msg1.len &&

@@ -20,6 +20,8 @@ main = do
     putStrLn "Passed: overwrite within the file"
     runProof extendPastEOF
     putStrLn "Passed: write past the end of the file"
+    runProof readPastEOF
+    putStrLn "Passed: read past the end advances by bytes read"
     interleavings
     putStrLn "Passed: shared write interleavings and replay"
 
@@ -65,17 +67,31 @@ extendPastEOF = do
         ensure (Strings.slice 0 2 updated.content == Strings.slice 0 2 content)
         ensure (Strings.sliceFrom 2 updated.content == bytes)
 
+readPastEOF :: Proof ()
+readPastEOF = do
+    initial <- File.newFile
+    let content = initial.content
+        file = initial {File.offset = 2}
+    checkWhen (content.len == 4) (File.read (file, 5)) $ \(updated, bytes) -> do
+        ensure (bytes == Strings.slice 2 4 content)
+        ensure (updated.offset == 4)
+        ensure (updated.content == content)
+
 checkWhen :: Predicate -> Paths result -> (result -> Proof ()) -> Proof ()
 checkWhen condition paths verify =
     forPaths (branch 0 condition (Just <$> paths) (pure Nothing)) (maybe (pure ()) verify)
 
 interleavings :: IO ()
 interleavings = do
-    let attempt slot = access slot "spinlock.spec" "swap_until"
-        acquire slot = [attempt slot, "P2B1"]
-        critical slot = map (access slot "file.spec")
+    let lockAcquired = "P2B1"
+        attempt slot = access File.program slot "spinlock.spec" "swap_until"
+        acquire slot = [attempt slot, lockAcquired]
+        writeBody = case [start | VM.Branch 1 _ _ start <- File.program] of
+            [start] -> takeWhile beforeReturn (drop start File.program)
+            _ -> error "Expected a single branch for empty writes"
+        critical slot = map (access writeBody slot "file.spec")
             ["read-content", "read-offset", "write-content", "write-offset"]
-        release slot = [access slot "spinlock.spec" "store_notify"]
+        release slot = [access File.program slot "spinlock.spec" "store_notify"]
         accesses slot = acquire slot ++ critical slot ++ release slot
         first = accesses "Proc0"
         second = accesses "Proc1"
@@ -85,7 +101,7 @@ interleavings = do
         waiting holder contender = bothNonempty ++ acquire holder ++ take 3 (critical holder)
             ++ [attempt contender, "P2B2"] ++ drop 3 (critical holder)
             ++ release holder ++ accesses contender
-    mapM_ checkReplay
+    mapM_ (\decisions -> checkReplay ([lockAcquired] ++ decisions ++ [lockAcquired]))
         [ bothNonempty ++ first ++ second
         , bothNonempty ++ second ++ first
         , waiting "Proc0" "Proc1"
@@ -96,6 +112,8 @@ interleavings = do
         && all ((Prelude.== [Proved]) . snd) paths
         then pure () else fail ("All protected File paths should complete and prove: " ++ show (setup, paths))
   where
+    beforeReturn (VM.Return _) = False
+    beforeReturn _ = True
     checkReplay decisions = do
         (setup, paths) <- checkTraces (Just decisions) (Generated.verificationWithLimit 48)
         case paths of
@@ -104,9 +122,9 @@ interleavings = do
 
 -- Resolve source locations from the generated labels so blank lines in a spec
 -- do not change the replay expectations.
-access :: String -> String -> String -> String
-access slot file operation = case
-    [label | instruction <- File.program,
+access :: [VM.Step File.File] -> String -> String -> String -> String
+access program slot file operation = case
+    [label | instruction <- program,
         label <- case instruction of
             VM.Shared name _ -> [name]
             VM.SharedControl name _ _ -> [name]

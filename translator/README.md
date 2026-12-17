@@ -3,8 +3,8 @@
 Run `make` or `make build` from the repository root to translate and compile the
 selected spec. `make run` also executes the verifier; `make translate` only
 generates its sources and Cabal files. All four targets accept `OBJ=<directory>`
-and default to `OBJ=fs/inode`. For example, use `make run OBJ=fs/file` to verify
-the File model. `make test` uses its own fixtures independently of `OBJ`.
+and default to `OBJ=fs/file`. Use `make run OBJ=fs/inode` to verify the Inode
+model. `make test` uses its own fixtures independently of `OBJ`.
 
 The translator reads `<OBJ>/__verify__.spec`, the other specs in that directory,
 and referenced `sync/*.spec` models. It uses the Python 3.10+ standard library.
@@ -146,7 +146,7 @@ If selected processes remain unfinished but all are BusyCheck, the path is
 reported as `stalled` (`WaitingStalled`) rather than completed or step-limited.
 Its postconditions are not evaluated. The first stalled trace is displayed and
 saved for replay when there is no postcondition counterexample.
-At 48 steps the File example has 15 paths, all proved. The default Inode example
+At 48 steps the File example has 15 paths, all proved. The Inode example
 uses a spinlock and checks the final contents based on which calls actually
 wrote bytes. Paths where neither call writes must leave the contents unchanged.
 
@@ -221,9 +221,10 @@ entry can assign to its own properties, for example
 add a scheduling point; any shared accesses by the call still do. After JOIN,
 the main verifier sees the completed process's updated properties.
 
-In `main()`, `let result = global.object.method(...)` calls a value-returning
-method on the shared root object. The call runs sequentially outside the
-scheduled region and carries the updated object into subsequent statements.
+In `main()`, `let result = global.object.method(...)` binds a method's return
+value. A standalone `global.object.method(...)` discards the return value.
+Both forms call a method on the shared root object sequentially outside the
+scheduled region and carry the updated object into subsequent statements.
 Method calls cannot be nested in other expressions.
 
 In `main()`, `ensures_when(condition, assertion)` checks the assertion only

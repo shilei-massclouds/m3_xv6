@@ -17,3 +17,21 @@ write(bytes: String) -> Int:
     self.lock.release()
 
     RETURN bytes.len
+
+read(size: Int) -> String:
+    self.lock.acquire()
+    let offset = self.offset
+    let end = offset + size
+    let ret = self.content[offset:end]
+    self.offset = offset + ret.len
+    self.lock.release()
+    RETURN ret
+
+size() -> Int:
+    RETURN self.content.len
+
+seek(offset: Int):
+    self.offset = offset
+
+tell() -> Int:
+    RETURN self.offset
