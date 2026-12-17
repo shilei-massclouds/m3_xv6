@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from string import Template
 
-from syntax import Expr, IDENTIFIER, Line, Section, SpecError, expression, sections
+from syntax import Expr, IDENTIFIER, Line, Section, SpecError, expression, sections, spec_imports
 from program import Compiler, TYPES, VALUES, signature
 
 
@@ -192,7 +192,7 @@ def parse_method_body(section):
     return statements
 
 
-def object_source(spec, models, points, process=None, shared=None, atomic_types=()):
+def object_source(spec, models, points, process=None, shared=None, atomic_types=None):
     compiler = Compiler(spec, models, points, parse_method_body, Conditional, process,
                         shared.name if shared else None, atomic_types)
     code = compiler.build()
@@ -222,7 +222,7 @@ def object_source(spec, models, points, process=None, shared=None, atomic_types=
     initializers, assignments = initialized_props(spec.props, models)
     fields_text = ", ".join(["id = identity", *assignments])
     exports = ", ".join([f"{spec.name}(..)", f"new{spec.name}", "program", *(f"{spec.name}.{name}" for name in names)])
-    control_import = "import Verification.Control (current)\n" if "Atomic.swapUntil" in code else ""
+    control_import = ""
     return (f"{{-# LANGUAGE OverloadedRecordDot #-}}\n\nmodule {spec.name} ({exports}) where\n\n{IMPORTS}\n"
             + "".join(f"import qualified {name}\n" for name in imports)
             + control_import
@@ -384,19 +384,42 @@ def verification_sections(path):
 
 
 def atomic_registry(lines, models):
-    registered = set()
+    registered = {}
     for line in lines:
         wildcard = re.fullmatch(r"([A-Z][A-Za-z0-9_]*)\.\*", line.text)
-        if not wildcard:
-            raise line.error("expected an atomic type wildcard, e.g. IntToken.*")
-        name = wildcard[1]
+        grouped = re.fullmatch(r"([A-Z][A-Za-z0-9_]*)\.\{(.+)\}", line.text)
+        single = re.fullmatch(r"([A-Z][A-Za-z0-9_]*)\.([a-z][A-Za-z0-9_]*)", line.text)
+        if not (wildcard or grouped or single):
+            raise line.error("expected Type.*, Type.method, or Type.{method, method}")
+        name = (wildcard or grouped or single)[1]
         if name in models and models[name].entry is not None:
             raise line.error(f"cannot register a process type as atomic: {name}")
         if name not in ATOMIC_PRIMITIVES and name not in models:
             raise line.error(f"unknown atomic type: {name}")
-        if name in registered:
-            raise line.error(f"duplicate atomic type: {name}")
-        registered.add(name)
+        if wildcard:
+            if name in registered:
+                raise line.error(f"duplicate or overlapping atomic declaration: {name}")
+            registered[name] = None
+            continue
+        if name not in models:
+            raise line.error(f"method-specific atomic declarations require a model type: {name}")
+        methods = [single[2]] if single else [method.strip() for method in grouped[2].split(",")]
+        if not methods or any(not re.fullmatch(r"[a-z][A-Za-z0-9_]*", method) for method in methods):
+            raise line.error("expected lowercase method names in an atomic declaration")
+        if len(set(methods)) != len(methods):
+            raise line.error(f"duplicate atomic method on {name}: {', '.join(methods)}")
+        available = {signature(section).name for section in models[name].methods}
+        unknown = sorted(set(methods) - available)
+        if unknown:
+            raise line.error(f"unknown method on {name}: {', '.join(unknown)}")
+        if name not in registered:
+            registered[name] = set()
+        if registered[name] is None:
+            raise line.error(f"atomic declaration overlaps wildcard: {name}")
+        duplicates = sorted(set(methods) & registered[name])
+        if duplicates:
+            raise line.error(f"duplicate atomic method on {name}: {', '.join(duplicates)}")
+        registered[name].update(methods)
     return registered
 
 
@@ -462,6 +485,31 @@ executable m3-xv6-proof
     (output_dir / "cabal.project").write_text(f"packages: {packages}\n", encoding="utf-8")
 
 
+def discover_specs(initial_paths):
+    discovered = []
+    seen = set()
+    visiting = set()
+
+    def visit(path):
+        path = path.resolve()
+        if path in seen:
+            return
+        if path in visiting:
+            raise SpecError(f"{path}: circular spec import")
+        if not path.is_file():
+            raise SpecError(f"{path}: imported spec does not exist")
+        visiting.add(path)
+        for imported in spec_imports(path):
+            visit(path.parent / imported)
+        visiting.remove(path)
+        seen.add(path)
+        discovered.append(path)
+
+    for path in initial_paths:
+        visit(path)
+    return discovered
+
+
 def translate(source_dir, output_dir, template_dir, build_executable=False):
     models = {}
     entry = source_dir / "__verify__.spec"
@@ -469,8 +517,8 @@ def translate(source_dir, output_dir, template_dir, build_executable=False):
         raise SpecError(f"{entry}: missing entry spec")
     atomic_lines, globals_, main_section = verification_sections(entry)
     library_specs = Path(__file__).resolve().parents[1] / "sync"
-    paths = sorted(source_dir.glob("*.spec"))
-    paths += [path for path in sorted(library_specs.glob("*.spec")) if path not in paths]
+    paths = discover_specs([*sorted(source_dir.glob("*.spec")),
+                            *sorted(library_specs.glob("*.spec"))])
     for path in paths:
         name = module_name(path)
         if name == "Main":

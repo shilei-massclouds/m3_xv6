@@ -8,7 +8,7 @@ import Primitives.AtomicBool (BoolToken)
 import Primitives.ID (ID)
 import Primitives.IntToken (IntToken, Predicate)
 import Primitives.StringToken (StringToken)
-import Verification.Control (Effect(..))
+import Verification.Control (Current, Effect(..), current)
 import Verification.Paths (Paths, assertAt, branch, stopAtLimit, stopWaiting)
 
 data Cursor = At Int | Done deriving (Eq, Show)
@@ -39,8 +39,8 @@ data Machine = Machine
 -- A program is immutable. Each process owns its pc, frames and instruction count.
 data Step shared
     = Local (Frame -> Frame)
-    | Shared String (shared -> Frame -> (shared, Frame))
-    | SharedControl String Int (shared -> Frame -> (shared, Frame, Effect))
+    | Shared String (Current -> shared -> Frame -> (shared, Frame))
+    | SharedControl String Int (Current -> shared -> Frame -> (shared, Frame, Effect))
     | Branch Int (Frame -> Predicate) Int Int
     | Assert String (Frame -> Predicate)
     | Call Int [(String, Frame -> Value)] (Maybe String)
@@ -53,7 +53,7 @@ data Step shared
 data Progress shared
     = Completed Machine
     | Blocked Machine
-    | Suspended String Machine (shared -> Paths (shared, Machine, Notification))
+    | Suspended String Machine (Current -> shared -> Paths (shared, Machine, Notification))
 
 defaultMaxSteps :: Int
 defaultMaxSteps = 48
@@ -110,9 +110,9 @@ advance limit otherSteps program machine = case cursor machine of
     tick pc stack = machine
         {cursor = At pc, frames = stack, instructionsRun = instructionsRun machine + 1}
     arguments frame = map (\(name, value) -> (name, value frame))
-    atomic label target values resume = pure $ Suspended label machine $ \shared -> do
+    atomic label target values resume = pure $ Suspended label machine $ \context shared -> do
         let entered = (start target values) {instructionsRun = instructionsRun machine + 1}
-        (updated, final, notification) <- drain limit otherSteps program shared entered
+        (updated, final, notification) <- drain context limit otherSteps program shared entered
         let resumed = resume (returnedValue final)
         pure (updated, resumed {instructionsRun = instructionsRun final}, notification)
     resumeCaller target destination caller rest value =
@@ -124,11 +124,11 @@ advance limit otherSteps program machine = case cursor machine of
         {cursor = Done, frames = [], instructionsRun = instructionsRun machine + 1, result = Just value})
     execute pc frame callers = case instruction pc of
         Local update -> continue (tick (pc + 1) (update frame : callers))
-        Shared label access -> pure $ Suspended label machine $ \shared ->
-            let (updated, nextFrame) = access shared frame
+        Shared label access -> pure $ Suspended label machine $ \context shared ->
+            let (updated, nextFrame) = access context shared frame
             in pure (updated, tick (pc + 1) (nextFrame : callers), Quiet)
-        SharedControl label point access -> pure $ Suspended label machine $ \shared ->
-            let (updated, nextFrame, effect) = access shared frame
+        SharedControl label point access -> pure $ Suspended label machine $ \context shared ->
+            let (updated, nextFrame, effect) = access context shared frame
                 successful = tick (pc + 1) (nextFrame : callers)
                 waiting = (tick pc (nextFrame : callers)) {runState = BusyCheck}
             in case effect of
@@ -178,11 +178,11 @@ returnedValue final = case result final of
 
 runProgram :: Int -> [Step shared] -> shared -> Machine -> Paths (shared, Value)
 runProgram limit program shared machine = do
-    (updated, final, _) <- drain limit 0 program shared machine
+    (updated, final, _) <- drain current limit 0 program shared machine
     pure (updated, returnedValue final)
 
-drain :: Int -> Int -> [Step shared] -> shared -> Machine -> Paths (shared, Machine, Notification)
-drain limit otherSteps program = run Quiet
+drain :: Current -> Int -> Int -> [Step shared] -> shared -> Machine -> Paths (shared, Machine, Notification)
+drain context limit otherSteps program = run Quiet
   where
     run pending shared machine = do
         progress <- advance limit otherSteps program machine
@@ -190,5 +190,5 @@ drain limit otherSteps program = run Quiet
             Completed final -> pure (shared, final, pending)
             Blocked _ -> stopWaiting
             Suspended _ _ access -> do
-                (updated, rest, notification) <- access shared
+                (updated, rest, notification) <- access context shared
                 run (if notification == Broadcast then Broadcast else pending) updated rest

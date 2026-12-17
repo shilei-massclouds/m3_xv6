@@ -1,6 +1,6 @@
 atomic:
     IntToken.*
-    Counter.*
+    Counter.{increment}
 
 globals:
     counter: Counter = newCounter()

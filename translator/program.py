@@ -49,11 +49,11 @@ def signature(section):
 
 
 class Compiler:
-    def __init__(self, root, models, points, parse_body, conditional, process=None, shared_name=None, atomic_types=()):
+    def __init__(self, root, models, points, parse_body, conditional, process=None, shared_name=None, atomic_types=None):
         self.root, self.models, self.points = root, models, points
         self.parse_body, self.conditional = parse_body, conditional
         self.process, self.shared_name = process, shared_name
-        self.atomic_types = atomic_types
+        self.atomic_types = atomic_types or {}
         self.code, self.labels, self.methods, self.receivers = [], {}, {}, {}
         self.next_label = 0
         self.collect(root, ())
@@ -224,7 +224,8 @@ class Compiler:
     def shared(self, line, operation, body, controlled=False):
         instruction = "SharedControl" if controlled else "Shared"
         point = f" {self.points.get(line, 0)}" if controlled else ""
-        self.emit(f"{instruction} {quoted(f'{line.path.name}:{line.number}:{operation}')}{point} (\\shared frame -> {body})")
+        context = "current" if re.search(r"\bcurrent\b", body) else "_"
+        self.emit(f"{instruction} {quoted(f'{line.path.name}:{line.number}:{operation}')}{point} (\\{context} shared frame -> {body})")
 
     def call(self, expr, env, receiver, line, destination=None, hop=False, result_type=None):
         if expr.kind != "call":
@@ -238,30 +239,37 @@ class Compiler:
         else:
             raise line.error("expected a method on the receiver")
         if target and target not in self.receivers and self.field_type(target, line) == "AtomicBool":
-            expected_count = {"swap": 1, "store": 1, "swap_until": 3, "store_notify": 1}.get(name)
+            expected_count = {"swap": 1, "store": 1, "swap_until": 3,
+                              "store_notify": 2, "is_held": 1}.get(name)
             if hop or expected_count is None or len(args) != expected_count:
-                raise line.error("expected swap(Bool), store(Bool), swap_until(Bool, Bool, current), or store_notify(Bool)")
-            if name == "swap_until":
+                raise line.error("expected swap(Bool), store(Bool), swap_until(Bool, Bool, current), "
+                                 "store_notify(Bool, current), or is_held(current)")
+            if name in {"swap_until", "store_notify", "is_held"}:
                 if args[-1] != Expr("name", "current"):
-                    raise line.error("swap_until requires current as its third argument")
+                    raise line.error(f"{name} requires current as its last argument")
                 args = args[:-1]
             values = [self.expression(arg, env, receiver, line)[:2] for arg in args]
             if any(token != "Bool" for token, _ in values):
                 raise line.error("AtomicBool value arguments must be Bool")
-            token = "Bool" if name == "swap" else "Unit"
+            token = "Bool" if name in {"swap", "is_held"} else "Unit"
             if destination and token == "Unit":
                 raise line.error(f"{name} does not return a value")
             flag = self.access(target)
-            code = values[0][1]
             if name == "swap":
+                code = values[0][1]
                 updated = self.update(target, "updatedFlag")
                 frame = f"bind {quoted(destination)} (VBool previous) frame" if destination else "frame"
                 body = f"let (updatedFlag, previous) = Atomic.swap {flag} {code} in ({updated}, {frame})"
             elif name == "store":
+                code = values[0][1]
                 body = f"({self.update(target, f'(Atomic.store {flag} {code})')}, frame)"
+            elif name == "is_held":
+                frame = f"bind {quoted(destination)} (VBool held) frame" if destination else "frame"
+                body = f"let held = Atomic.isHeld {flag} current in (shared, {frame})"
             else:
+                code = values[0][1]
                 call = (f"Atomic.swapUntil {flag} {code} {values[1][1]} current" if name == "swap_until"
-                        else f"Atomic.storeNotify {flag} {code}")
+                        else f"Atomic.storeNotify {flag} {code} current")
                 body = f"let (updatedFlag, effect) = {call} in ({self.update(target, 'updatedFlag')}, frame, effect)"
             self.shared(line, name, body, controlled=name in {"swap_until", "store_notify"})
             return token
@@ -278,7 +286,8 @@ class Compiler:
         arguments = ", ".join(f"({quoted('arg_' + name)}, {local_function(self.pack(token, code))})"
                               for (name, _), (token, code) in zip(method.params, values))
         operation = "NextHop" if hop else "Call"
-        if self.receivers[target].name in self.atomic_types:
+        registered = self.atomic_types.get(self.receivers[target].name, ())
+        if registered is None or name in registered:
             trace = quoted(f"{line.path.name}:{line.number}:atomic-{name}")
             operation = f"Atomic{operation} {trace}"
         instruction = f"{operation} {label} [{arguments}]"

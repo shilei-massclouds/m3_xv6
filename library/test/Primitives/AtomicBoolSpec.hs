@@ -3,13 +3,15 @@ module Primitives.AtomicBoolSpec (testCases) where
 import Prelude hiding ((==), (/=))
 import Primitives.AtomicBool
 import Primitives.IntToken
-import Verification.Control (Effect(..), current)
+import Primitives.ID (newID)
+import Verification.Control (Effect(..), current, withCurrent)
 
 testCases :: [(String, IO ())]
 testCases =
     [ ("swap returns the old value and store preserves identity", runProof transitions)
     , ("symbolic booleans remain symbolic", runProof symbolicValue)
     , ("swap_until compares the old value and store_notify broadcasts", runProof waitingEffects)
+    , ("atomic booleans retain their owning process", runProof ownership)
     ]
 
 transitions :: Proof ()
@@ -41,7 +43,7 @@ waitingEffects = do
     let expected = fromPredicate (inputValue == 0)
         (locked, success) = swapUntil original (boolean True) expected current
         (_, failed) = swapUntil locked (boolean True) (boolean False) current
-        (cleared, notification) = storeNotify locked (boolean False)
+        (cleared, notification) = storeNotify locked (boolean False) current
         (_, observed) = swap cleared (boolean True)
     case success of
         Await condition -> ensure (fromPredicate condition == fromPredicate (inputValue /= 0))
@@ -54,3 +56,18 @@ waitingEffects = do
         _ -> error "store_notify must broadcast"
     ensure (observed == boolean False)
     ensure (atomicBoolID cleared == atomicBoolID original)
+
+ownership :: Proof ()
+ownership = do
+    first <- newID
+    second <- newID
+    original <- newAtomicBool
+    let firstContext = withCurrent first
+        secondContext = withCurrent second
+        (locked, _) = swapUntil original (boolean True) (boolean False) firstContext
+        (released, _) = storeNotify locked (boolean False) firstContext
+        (taken, _) = swapUntil released (boolean True) (boolean False) secondContext
+    ensure (isHeld locked firstContext == boolean True)
+    ensure (isHeld locked secondContext == boolean False)
+    ensure (isHeld released firstContext == boolean False)
+    ensure (isHeld taken secondContext == boolean True)

@@ -30,18 +30,46 @@ class Section:
         return self.body
 
 
-def sections(path):
+IMPORT = re.compile(r'import\s+"([^"]+)"')
+
+
+def source_lines(path):
     source = path.read_text(encoding="utf-8")
     source = re.sub(r"/\*.*?\*/", lambda match: re.sub(r"[^\n]", " ", match[0]), source, flags=re.S)
+    return source.splitlines()
+
+
+def spec_imports(path):
+    imports = []
+    for number, raw in enumerate(source_lines(path), 1):
+        text = raw.strip()
+        if not text:
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        if text.startswith("import "):
+            line = Line(path, number, text, indent)
+            match = IMPORT.fullmatch(text)
+            if indent or not match:
+                raise line.error('expected a top-level import "path"')
+            imports.append(match[1])
+    return imports
+
+
+def sections(path):
     result = []
     pending = None
     depth = 0
-    for number, raw in enumerate(source.splitlines(), 1):
+    for number, raw in enumerate(source_lines(path), 1):
         text = raw.strip()
         if not text:
             continue
         indent = len(raw) - len(raw.lstrip())
         line = Line(path, number, text, indent)
+        if text.startswith("import "):
+            match = IMPORT.fullmatch(text)
+            if indent or not match:
+                raise line.error('expected a top-level import "path"')
+            continue
         if pending is not None:
             line = Line(path, pending.number, f"{pending.text} {text}", pending.indent)
         elif not indent:

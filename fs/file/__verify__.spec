@@ -2,6 +2,7 @@ atomic:
     IntToken.*
     StringToken.*
     AtomicBool.*
+    Inode.{write, read}
 
 globals:
     file: File = newFile()

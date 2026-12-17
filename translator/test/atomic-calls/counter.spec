@@ -8,3 +8,6 @@ increment() -> Int:
     IF updated == 0:
         RETURN 0
     RETURN updated
+
+observe() -> Int:
+    RETURN self.value

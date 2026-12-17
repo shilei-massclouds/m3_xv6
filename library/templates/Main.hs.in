@@ -21,6 +21,7 @@ import System.IO (hClose, hPutStr, openTempFile)
 import System.IO.Error (tryIOError)
 import Text.Read (readMaybe)
 import Verification.Paths (Paths, checkTraces, chooseStep, ${guard_import}onPath, stopAtLimit, stopWaiting)
+import qualified Verification.Control as Control
 import qualified Verification.Steps as VM
 
 ${global_record}
@@ -39,7 +40,7 @@ ${get_slots}
 setProc :: ProcSlot -> ${process_type} -> Global -> Global
 ${set_slots}
 
-data Pending = Pending ProcSlot String (${shared_type} -> Paths (${shared_type}, VM.Machine, VM.Notification))
+data Pending = Pending ProcSlot String (Control.Current -> ${shared_type} -> Paths (${shared_type}, VM.Machine, VM.Notification))
 
 allSlots :: [ProcSlot]
 allSlots = ${all_slots}
@@ -67,9 +68,9 @@ wakeBusy global = foldr wakeProc global allSlots
 
 commit :: Pending -> Global -> Paths Global
 commit (Pending slot _ access) global = do
-    (updated, nextMachine, notification) <- access global.${shared_field}
     let proc = getProc slot global
-        afterAccess = setProc slot (proc {machine = nextMachine}) (global {${shared_field} = updated})
+    (updated, nextMachine, notification) <- access (Control.withCurrent proc.id) global.${shared_field}
+    let afterAccess = setProc slot (proc {machine = nextMachine}) (global {${shared_field} = updated})
     pure (if notification Prelude.== VM.Broadcast then wakeBusy afterAccess else afterAccess)
 
 schedule :: [ProcSlot] -> Global -> Paths Global

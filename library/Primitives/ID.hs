@@ -1,7 +1,7 @@
 module Primitives.ID
     ( ID
-    , newID
+    , anonymousID, newID
     ) where
 
-import Primitives.ID.Internal (ID)
+import Primitives.ID.Internal (ID, anonymousID)
 import Primitives.IntToken.Internal (newID)

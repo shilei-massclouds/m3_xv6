@@ -1,34 +1,36 @@
+import "../inode/inode.spec"
 
 props:
-    content: String = newString()
-    offset: Int = newIntInRange(0, content.len + 1)
-    lock: SpinLock = newSpinLock()
+    inode: Inode = newInode()
+    offset: Int = newInt()
 
 write(bytes: String) -> Int:
     IF bytes.len == 0:
         RETURN 0
 
-    self.lock.acquire()
-    let content = self.content
+    self.inode.lock.acquire()
     let offset = self.offset
-    let new_offset = offset + bytes.len
-    self.content = content[0:offset] ++ bytes ++ content[new_offset:]
-    self.offset = new_offset
-    self.lock.release()
+    let ret = self.inode.write(bytes, offset)
+    IF ret < 0:
+        self.inode.lock.release()
+        RETURN ret
 
-    RETURN bytes.len
+    self.offset = offset + ret
+    self.inode.lock.release()
+
+    RETURN ret
 
 read(size: Int) -> String:
-    self.lock.acquire()
+    self.inode.lock.acquire()
     let offset = self.offset
-    let end = offset + size
-    let ret = self.content[offset:end]
+    let ret = self.inode.read(offset, size)
     self.offset = offset + ret.len
-    self.lock.release()
+    self.inode.lock.release()
     RETURN ret
 
 size() -> Int:
-    RETURN self.content.len
+    let value = self.inode.size()
+    RETURN value
 
 seek(offset: Int):
     self.offset = offset

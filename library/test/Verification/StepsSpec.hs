@@ -25,13 +25,13 @@ program :: [Step [String]]
 program =
     [ Local (bind "outer" (VInt 7))
     , Call 4 [] (Just "answer")
-    , Shared "outer" (\events frame -> (events ++ ["outer"], frame))
+    , Shared "outer" (\_ events frame -> (events ++ ["outer"], frame))
     , Return (\frame -> VInt (asInt (get "outer" frame) + asInt (get "answer" frame)))
-    , Shared "attempt" (\events frame ->
+    , Shared "attempt" (\_ events frame ->
         (events ++ ["attempt"], bind "again" (VBool (boolean (null events))) frame))
     , Branch 1 (asPredicate . asBool . get "again") 6 9
     , NextHop 4 []
-    , Shared "after-hop" (\events frame -> (events ++ ["after-hop"], frame))
+    , Shared "after-hop" (\_ events frame -> (events ++ ["after-hop"], frame))
     , Return (const (VInt 2))
     , Return (const (VInt 2))
     ]
@@ -47,7 +47,7 @@ deferredHop = do
         case progress of
             Suspended _ paused access -> do
                 let position = (cursor paused, length (frames paused))
-                (updated, next, _) <- access events
+                (updated, next, _) <- access current events
                 walk updated next (positions ++ [position])
             Blocked _ -> error "NEXTHOP does not suspend the process"
             Completed final
@@ -64,11 +64,11 @@ atomicHop = do
         first <- advance 7 0 steps (start 0 [])
         case first of
             Suspended "before-hop" _ access -> do
-                (afterFirst, resumed, _) <- access 0
+                (afterFirst, resumed, _) <- access current 0
                 next <- advance 7 0 steps resumed
                 case next of
                     Suspended "atomic-hop" paused commit | cursor paused Prelude.== At 5 -> do
-                        (updated, afterHop, _) <- commit afterFirst
+                        (updated, afterHop, _) <- commit current afterFirst
                         done <- advance 7 0 steps afterHop
                         case done of
                             Completed final | instructionsRun final Prelude.== 7, Just value <- result final ->
@@ -83,9 +83,9 @@ atomicHop = do
         , Return (get "answer")
         , Goto 2
         , AtomicNextHop "atomic-hop" 6 [("amount", const (VInt 2))]
-        , Shared "before-hop" (\counter frame -> (counter + 1, frame))
+        , Shared "before-hop" (\_ counter frame -> (counter + 1, frame))
         , Return (const (VInt 0))
-        , Shared "inside-hop" (\counter frame ->
+        , Shared "inside-hop" (\_ counter frame ->
             let updated = counter + asInt (get "amount" frame)
             in (updated, bind "updated" (VInt updated) frame))
         , Return (get "updated")
@@ -130,7 +130,7 @@ pureLoop = do
 waitingProgram :: [Step AtomicBool]
 waitingProgram =
     [ Local (bind "saved" (VInt 7))
-    , SharedControl "attempt" 3 (\flag frame ->
+    , SharedControl "attempt" 3 (\_ flag frame ->
         let (updated, effect) = Atomic.swapUntil flag (boolean True) (boolean False) current
         in (updated, frame, effect))
     , Return (get "saved")
@@ -143,7 +143,7 @@ waitingState = do
         progress <- advance 20 0 waitingProgram (start 0 [])
         case progress of
             Suspended _ _ attempt -> do
-                (locked, waiting, signal) <- attempt (Atomic.store initial (boolean True))
+                (locked, waiting, signal) <- attempt current (Atomic.store initial (boolean True))
                 if cursor waiting Prelude.== At 1 && runState waiting Prelude.== BusyCheck
                     && instructionsRun waiting Prelude.== 2 && signal Prelude.== Quiet
                     then pure () else error "Failed swap must park at its own pc"
@@ -154,7 +154,7 @@ waitingState = do
                 ready <- advance 20 0 waitingProgram (wake waiting)
                 case ready of
                     Suspended _ _ retry -> do
-                        (updated, resumed, _) <- retry (Atomic.store locked (boolean False))
+                        (updated, resumed, _) <- retry current (Atomic.store locked (boolean False))
                         if cursor resumed Prelude.== At 2 && runState resumed Prelude.== Running
                             && instructionsRun resumed Prelude.== 3
                             then pure () else error "Successful swap must advance one instruction"

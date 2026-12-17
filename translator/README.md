@@ -7,7 +7,10 @@ and default to `OBJ=fs/file`. Use `make run OBJ=fs/inode` to verify the Inode
 model. `make test` uses its own fixtures independently of `OBJ`.
 
 The translator reads `<OBJ>/__verify__.spec`, the other specs in that directory,
-and referenced `sync/*.spec` models. It uses the Python 3.10+ standard library.
+recursively follows top-level imports such as `import "../inode/inode.spec"`,
+and includes the referenced `sync/*.spec` models. Imports are resolved relative
+to the importing file, and each imported spec is emitted once. It uses the
+Python 3.10+ standard library.
 `__verify__.spec` becomes `Main.hs`; other files use the type spelling declared
 in properties/globals, or an uppercase first letter when no spelling is
 declared. Thus `sync/spinlock.spec` becomes `SpinLock`. The Haskell entry point
@@ -48,29 +51,34 @@ in `main()` still checks the entry spec's postcondition.
 ## Atomic operation registry
 
 An optional `atomic:` section before `globals:` in `__verify__.spec` lists
-types whose operations may be treated as atomic in this verification:
+the operations that may be treated as atomic in this verification:
 
 ```text
 atomic:
     IntToken.*
     StringToken.*
     AtomicBool.*
+    Inode.{write, read}
 ```
 
-Only `Type.*` entries are supported. This is a trusted declaration, not a
-proof or a lock. Primitive token expressions already execute as indivisible
-value operations. `AtomicBool.*` documents the built-in scheduling granularity:
+`Type.*` registers every method on a type. `Type.method` and
+`Type.{method, method}` register only the named methods. This is a trusted
+declaration, not a proof or a lock. Primitive types use the wildcard form.
+Primitive token expressions already execute as indivisible value operations.
+`AtomicBool.*` documents the built-in scheduling granularity:
 each swap, store or store-and-notify is one step, and each `swap_until` attempt
 is one step; the wait and later retries are not part of that step.
-A call to a method on a registered composite type is one scheduling point at its call site:
-the verifier still explores its symbolic branches but does not schedule
-another thread until it returns. Its internal instructions still count
+A call to a registered composite method is one scheduling point at its call
+site: the verifier still explores its symbolic branches and checks assertions,
+but does not schedule another thread until it returns. Its internal instructions still count
 toward the step limit. A notification is delivered on completion; an atomic
 body that would block cannot complete as one step and is reported as stalled.
 For a `NEXTHOP` to a registered method, the scheduling point occurs when it
 actually transfers control on return.
 
-Leave a type unregistered when verifying its methods against interleavings.
+Leave a method unregistered when verifying it against interleavings. Inode's
+`write` and `read` may be registered by a higher-level verification after they
+have been proved, while `size` remains expanded until it is explicitly proved.
 `File.*` and `SpinLock.*` are absent from `fs/file/__verify__.spec`, so the verifier
 continues exploring `File.write` and can schedule other threads while a lock
 acquisition waits.
@@ -90,7 +98,9 @@ acquire():
     self.flag.swap_until(True, False, current)
 
 release():
-    self.flag.store_notify(False)
+    let is_held = self.flag.is_held(current)
+    ensures(is_held)
+    self.flag.store_notify(False, current)
 ```
 
 `swap_until(value, expected_old, current)` performs one atomic swap. If its old
@@ -99,8 +109,11 @@ it stays at that instruction with its call frames and locals intact, and enters
 BusyCheck. This attempt consumes one instruction. BusyCheck processes do not
 participate in scheduling or spend instructions while waiting.
 
-`store_notify(value)` commits the store and changes every unfinished BusyCheck
-process to Running in the same transition. It needs no `current` argument.
+`store_notify(value, current)` commits the store and changes every unfinished
+BusyCheck process to Running in the same transition. `AtomicBool` records the
+current Proc ID only when `swap_until` succeeds, clears it on a matching
+`store_notify`, and exposes it through `is_held(current)`. The generated
+`SpinLock.release` assertion therefore checks ownership before releasing.
 Notification is global, including waiters on unrelated AtomicBool objects;
 there are no versions, watched targets or waiting collections. Woken processes
 keep their pcs and must actually retry the swap before proceeding. A failed
@@ -204,8 +217,10 @@ The suites check atomic state/identity, explicit nested pcs,
 deferred one-shot jumps, stack reuse, local-only loops, exact step bounds,
 process selection, boundary writes, serial and contended File writes, failed
 acquire attempts inside a critical section, replay, and a counter whose reads
-are inside the lock. File and counter schedules all complete and prove under
-the default bound. Tests also cover global notifications, unrelated waiters,
+are inside the lock. The File fixture intentionally uses unconstrained
+`newInt()` offsets, so it accepts observable counterexamples while checking
+that generation and scheduling complete. Counter schedules prove under the
+default bound. Tests also cover global notifications, unrelated waiters,
 ordinary stores without notification, waiting stalls, symbolic wait conditions,
 and preserved pcs/locals across suspension. Smaller bounds still stop execution;
 local-only NEXTHOP loops remain protected.
