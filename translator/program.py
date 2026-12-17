@@ -210,6 +210,17 @@ class Compiler:
     def pack(self, token, code):
         return "VUnit" if token == "Unit" else f"({VALUES[token][0]} {code})"
 
+    def bind_expression(self, expr, env, receiver, line, key):
+        if expr.kind == "call":
+            return self.call(expr, env, receiver, line, key)
+        token, code, reads = self.expression(expr, env, receiver, line, True)
+        binding = f"bind {quoted(key)} {self.pack(token, code)} frame"
+        if reads:
+            self.shared(line, "read-" + ".".join(reads[0]), f"(shared, {binding})")
+        else:
+            self.emit(f"Local (\\frame -> {binding})")
+        return token
+
     def shared(self, line, operation, body, controlled=False):
         instruction = "SharedControl" if controlled else "Shared"
         point = f" {self.points.get(line, 0)}" if controlled else ""
@@ -323,17 +334,16 @@ class Compiler:
                     if name in {"self", "current"}:
                         raise line.error(f"{name} is reserved")
                     key = f"local_{line.path.stem}_{line.number}_{name}"
-                    expr = expression(line, rhs)
-                    if expr.kind == "call":
-                        token = self.call(expr, env, receiver, line, key)
-                    else:
-                        token, code, reads = self.expression(expr, env, receiver, line, True)
-                        binding = f"bind {quoted(key)} {self.pack(token, code)} frame"
-                        if reads:
-                            self.shared(line, "read-" + ".".join(reads[0]), f"(shared, {binding})")
-                        else:
-                            self.emit(f"Local (\\frame -> {binding})")
+                    token = self.bind_expression(expression(line, rhs), env, receiver, line, key)
                     env[name] = (token, key)
+                elif assignment and receiver is None:
+                    lhs, rhs = assignment.groups()
+                    if lhs not in env:
+                        raise line.error(f"unknown private process property: {lhs}")
+                    expected, key = env[lhs]
+                    token = self.bind_expression(expression(line, rhs), env, receiver, line, key)
+                    if expected != token:
+                        raise line.error(f"expected {expected} for {lhs}, got {token}")
                 elif assignment:
                     lhs, rhs = assignment.groups()
                     path = self.object_path(expression(line, lhs), receiver, line)

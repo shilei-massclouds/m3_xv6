@@ -9,6 +9,7 @@ globals:
     proc1: Proc = newProc()
 
 main():
+    let old_content = global.inode.content
     let offset0 = global.proc0.offset
     let offset1 = global.proc1.offset
     let msg0 = global.proc0.msg
@@ -19,9 +20,17 @@ main():
     START global.proc0, global.proc1
     JOIN global.proc0, global.proc1
 
+    let ret0 = global.proc0.ret
+    let ret1 = global.proc1.ret
     let new_content = global.inode.content
 
-    ensures(
+    ensures_when(
+        ret0 > 0 && ret1 > 0,
         new_content[offset0:new_offset0] == msg0 ||
         new_content[offset1:new_offset1] == msg1
     )
+
+    ensures_when(ret0 > 0 && ret1 <= 0, new_content[offset0:new_offset0] == msg0)
+    ensures_when(ret1 > 0 && ret0 <= 0, new_content[offset1:new_offset1] == msg1)
+
+    ensures_when(ret0 <= 0 && ret1 <= 0, new_content == old_content)

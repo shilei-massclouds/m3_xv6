@@ -1,6 +1,6 @@
 module Verification.Steps
     ( Cursor(..), RunState(..), Notification(..), Value(..), Frame(..), Machine(..), Step(..), Progress(..)
-    , defaultMaxSteps, start, bind, get, asInt, asString, asBool, asID
+    , defaultMaxSteps, start, bind, get, completedLocal, asInt, asString, asBool, asID
     , advance, runProgram, wake
     ) where
 
@@ -33,6 +33,7 @@ data Machine = Machine
     , frames :: [Frame]
     , instructionsRun :: !Int
     , result :: Maybe Value
+    , savedEntryLocals :: Maybe [(String, Value)]
     }
 
 -- A program is immutable. Each process owns its pc, frames and instruction count.
@@ -58,7 +59,7 @@ defaultMaxSteps :: Int
 defaultMaxSteps = 48
 
 start :: Int -> [(String, Value)] -> Machine
-start address bindings = Machine (At address) Running [Frame bindings Nothing Nothing] 0 Nothing
+start address bindings = Machine (At address) Running [Frame bindings Nothing Nothing] 0 Nothing Nothing
 
 wake :: Machine -> Machine
 wake machine = case cursor machine of
@@ -70,6 +71,11 @@ bind name value frame = frame {locals = (name, value) : filter ((/= name) . fst)
 
 get :: String -> Frame -> Value
 get name frame = maybe (error ("Missing local: " ++ name)) id (lookup name (locals frame))
+
+completedLocal :: String -> Machine -> Maybe Value
+completedLocal name machine = case cursor machine of
+    Done -> savedEntryLocals machine >>= lookup name
+    At _ -> Nothing
 
 asInt :: Value -> IntToken
 asInt (VInt value) = value
@@ -111,8 +117,11 @@ advance limit otherSteps program machine = case cursor machine of
         pure (updated, resumed {instructionsRun = instructionsRun final}, notification)
     resumeCaller target destination caller rest value =
         tick target (maybe caller (\name -> bind name value caller) destination : rest)
-    finish value = machine {cursor = Done, frames = [], instructionsRun = instructionsRun machine + 1,
-                            result = Just value}
+    saveEntry frame updated = case savedEntryLocals updated of
+        Nothing -> updated {savedEntryLocals = Just (locals frame)}
+        Just _ -> updated
+    finish frame value = saveEntry frame (machine
+        {cursor = Done, frames = [], instructionsRun = instructionsRun machine + 1, result = Just value})
     execute pc frame callers = case instruction pc of
         Local update -> continue (tick (pc + 1) (update frame : callers))
         Shared label access -> pure $ Suspended label machine $ \shared ->
@@ -149,16 +158,17 @@ advance limit otherSteps program machine = case cursor machine of
         Return value -> case nextHop frame of
             Just (Hop Nothing target values) ->
                 -- Consume the override only on normal return; reuse this call level.
-                continue (tick target (Frame values (returnTo frame) Nothing : callers))
+                let jumped = tick target (Frame values (returnTo frame) Nothing : callers)
+                in continue (if null callers then saveEntry frame jumped else jumped)
             Just (Hop (Just label) target values) -> case (returnTo frame, callers) of
                 (Just (address, destination), caller : rest) ->
                     atomic label target values (resumeCaller address destination caller rest)
-                (Nothing, []) -> atomic label target values finish
+                (Nothing, []) -> atomic label target values (finish frame)
                 _ -> error "Invalid return frame"
             Nothing -> case (returnTo frame, callers) of
                 (Just (target, destination), caller : rest) ->
                     continue (resumeCaller target destination caller rest (value frame))
-                (Nothing, []) -> pure (Completed (finish (value frame)))
+                (Nothing, []) -> pure (Completed (finish frame (value frame)))
                 _ -> error "Invalid return frame"
 
 returnedValue :: Machine -> Value

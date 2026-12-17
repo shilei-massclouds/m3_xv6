@@ -1,7 +1,7 @@
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 
 module Verification.Paths
-    ( Paths, Choice, branch, assertAt, chooseStep, forPaths, forSelectedPath, onPath, checkTraces, stopAtLimit, stopWaiting
+    ( Paths, Choice, branch, assertAt, guardAssertion, chooseStep, forPaths, forSelectedPath, onPath, checkTraces, stopAtLimit, stopWaiting
     ) where
 
 import Control.Monad.Trans.Cont (ContT(..))
@@ -38,6 +38,10 @@ branch :: Int -> Predicate -> Paths result -> Paths result -> Paths result
 branch point (Predicate condition guard) yes no = do
     onPath (ensure (Predicate guard (SBV.literal True)))
     decide [(branchName (point, 1), condition, yes), (branchName (point, 2), SBV.sNot condition, no)]
+
+guardAssertion :: Predicate -> Predicate -> Predicate
+guardAssertion (Predicate condition conditionGuard) (Predicate assertion assertionGuard) =
+    Predicate (conditionGuard SBV..&& (condition SBV..=> (assertionGuard SBV..&& assertion))) (SBV.literal True)
 
 assertAt :: String -> Predicate -> Paths ()
 assertAt source (Predicate condition guard) = decide

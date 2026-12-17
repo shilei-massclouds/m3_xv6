@@ -13,19 +13,18 @@ write(bytes: String, offset: Int) -> Int:
     self.lock.acquire()
 
     let content = self.content
-    IF offset <= content.len:
-        let new_offset = offset + bytes.len
-        self.content = content[0:offset] ++ bytes ++ content[new_offset:]
-        let new_content = self.content
-        let ret = bytes.len
-    ELSE:
-        let ret = -1
+    IF offset > content.len:
+        self.lock.release()
+        RETURN -1
+
+    let new_offset = offset + bytes.len
+    self.content = content[0:offset] ++ bytes ++ content[new_offset:]
+    let new_content = self.content
 
     self.lock.release()
 
     ensures(
-        ret == -1 ||
         new_content == content[0:offset] ++ bytes ++ content[new_offset:]
     )
 
-    RETURN ret
+    RETURN bytes.len

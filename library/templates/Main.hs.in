@@ -13,14 +13,14 @@ import Primitives.ID (ID, newID)
 import Primitives.IntToken
 import qualified Primitives.AtomicBool as Atomic
 import qualified Primitives.StringToken as Strings
-import ${process_type} (${local_import}${process_type}(..), new${process_type})
+import ${process_type} (${local_import}${process_type}(..), completeProc, new${process_type})
 import System.Directory (createDirectoryIfMissing)
 import System.Environment (getArgs)
 import System.Exit (die, exitFailure)
 import System.IO (hClose, hPutStr, openTempFile)
 import System.IO.Error (tryIOError)
 import Text.Read (readMaybe)
-import Verification.Paths (Paths, checkTraces, chooseStep, onPath, stopAtLimit, stopWaiting)
+import Verification.Paths (Paths, checkTraces, chooseStep, ${guard_import}onPath, stopAtLimit, stopWaiting)
 import qualified Verification.Steps as VM
 
 ${global_record}
@@ -54,7 +54,7 @@ prepare maxSteps slot global = do
     progress <- VM.advance maxSteps otherSteps current.steps current.machine
     case progress of
         VM.Blocked _ -> pure (global, [])
-        VM.Completed nextMachine -> pure (setProc slot (current {machine = nextMachine}) global, [])
+        VM.Completed nextMachine -> pure (setProc slot (completeProc current nextMachine) global, [])
         VM.Suspended label nextMachine access ->
             pure (setProc slot (current {machine = nextMachine}) global, [Pending slot label access])
 

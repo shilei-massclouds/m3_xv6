@@ -146,9 +146,9 @@ If selected processes remain unfinished but all are BusyCheck, the path is
 reported as `stalled` (`WaitingStalled`) rather than completed or step-limited.
 Its postconditions are not evaluated. The first stalled trace is displayed and
 saved for replay when there is no postcondition counterexample.
-At 48 steps the File example has 15 paths, all proved. The default Inode
-example intentionally refutes both a method assertion (unlocked writers can
-interfere) and the entry postcondition (failed writes are not accounted for).
+At 48 steps the File example has 15 paths, all proved. The default Inode example
+uses a spinlock and checks the final contents based on which calls actually
+wrote bytes. Paths where neither call writes must leave the contents unchanged.
 
 The verifier enumerates schedules in one executable. For each complete path,
 the solver checks whether assumptions and path conditions permit the
@@ -215,4 +215,12 @@ of instances. START must immediately precede JOIN with the same targets.
 Properties can contain nonrecursive composite objects at fixed receiver paths;
 object-valued parameters/returns, arbitrary object aliases, and locally
 constructed composite objects are not supported. Process properties remain
-private and available to the main verifier outside the scheduled region.
+private and available to the main verifier outside the scheduled region. An
+entry can assign to its own properties, for example
+`self.ret = global.inode.write(self.msg, self.offset)`. The assignment does not
+add a scheduling point; any shared accesses by the call still do. After JOIN,
+the main verifier sees the completed process's updated properties.
+
+In `main()`, `ensures_when(condition, assertion)` checks the assertion only
+when the symbolic condition holds. A false condition skips only this assertion,
+without introducing a scheduling choice or discarding the path.

@@ -15,7 +15,7 @@ from program import Compiler, TYPES, VALUES
 
 CONSTRUCTORS = {"newInt": ("newIntToken", 0), "newIntInRange": ("newIntTokenInRange", 2),
                 "newString": ("Strings.newStringToken", 0), "newAtomicBool": ("Atomic.newAtomicBool", 0)}
-OPERATORS = {"&&": ".&&.", "||": ".||.", "++": "Strings.++", "!=": "/="}
+OPERATORS = {"++": "Strings.++", "!=": "/="}
 ATOMIC_PRIMITIVES = {"IntToken", "StringToken", "AtomicBool", "BoolToken", "ID"}
 IMPORTS = """import Prelude hiding ((==), (/=), (<), (<=), (>), (>=), id)
 import Primitives.ID (ID, newID)
@@ -114,7 +114,12 @@ def render(expr, line, bindings, process_props=None):
         return f"(negate {sub(terms[0])})"
     if kind == "binary":
         left, right = map(sub, terms)
-        return f"({left} {OPERATORS.get(value, value)} {right})"
+        if value in {"&&", "||"}:
+            return f"(Atomic.fromPredicate (Atomic.asPredicate {left} .{value}. Atomic.asPredicate {right}))"
+        operation = f"({left} {OPERATORS.get(value, value)} {right})"
+        if value in {"==", "!=", "/=", "<", "<=", ">", ">="}:
+            return f"(Atomic.fromPredicate {operation})"
+        return operation
     if kind == "slice":
         receiver, start, *end = map(sub, terms)
         return f"(Strings.slice {start} {end[0]} {receiver})" if end else f"(Strings.sliceFrom {start} {receiver})"
@@ -238,12 +243,16 @@ def process_source(spec, shared, models):
     initial_local = f"Local {{{', '.join(assignments)}}}" if assignments else "Local"
     bindings = ", ".join(f'({json.dumps("prop_" + prop.name)}, {VALUES[prop.type_name][0]} initial_{prop.name})'
                          for prop in spec.props)
+    completed_fields = ", ".join(
+        f"{prop.name} = maybe proc.props.{prop.name} VM.{VALUES[prop.type_name][1]} "
+        f"(VM.completedLocal {json.dumps('prop_' + prop.name)} final)" for prop in spec.props)
+    completed_props = f", props = Local {{{completed_fields}}}" if completed_fields else ""
     return f"""{{-# LANGUAGE DataKinds #-}}
 {{-# LANGUAGE FlexibleInstances #-}}
 {{-# LANGUAGE MultiParamTypeClasses #-}}
 {{-# LANGUAGE OverloadedRecordDot #-}}
 
-module {spec.name} (Cursor(..), Local(..), {spec.name}(..), new{spec.name}) where
+module {spec.name} (Cursor(..), Local(..), {spec.name}(..), new{spec.name}, completeProc) where
 
 import qualified {shared.type_name}
 import GHC.Records (HasField(..))
@@ -257,6 +266,9 @@ import qualified Verification.Steps as VM
 
 instance HasField "cursor" {spec.name} Cursor where
     getField proc = proc.machine.cursor
+
+completeProc :: {spec.name} -> VM.Machine -> {spec.name}
+completeProc proc final = proc {{machine = final{completed_props}}}
 
 new{spec.name} :: Proof {spec.name}
 new{spec.name} = do
@@ -306,8 +318,15 @@ def main_body(section, processes, slots):
             version += 1
             bindings["global"] = f"global{version}"
             body.append(f"    global{version} <- scheduleWithLimit maxSteps [{', '.join(targets)}] {current}")
-        elif text.startswith("ensures(") and text.endswith(")"):
-            result = render(expression(line, text[8:-1]), line, bindings, process_props)
+        elif match := re.match(r"(ensures(?:_when)?)\(", text):
+            name = match[1]
+            call = expression(line)
+            arity = 2 if name == "ensures_when" else 1
+            if call.kind != "call" or call.children[0] != Expr("name", name) or len(call.children) != arity + 1:
+                raise line.error(f"expected {name}({'condition, ' if arity == 2 else ''}assertion)")
+            predicates = [f"(Atomic.asPredicate {render(arg, line, bindings, process_props)})"
+                          for arg in call.children[1:]]
+            result = f"guardAssertion {' '.join(predicates)}" if arity == 2 else predicates[0]
             assertion = f"assertion{line.number}"
             body.append(f"    let {assertion} = {result}")
             assertions.append(assertion)
@@ -377,6 +396,7 @@ def main_source(path, globals_, main_section, models, template):
                                initializers=initializers, assignments=assignments, slots=" | ".join(slots.values()),
                                get_slots=get_slots, set_slots=set_slots,
                                local_import="Local(..), " if models[process_type].props else "",
+                               guard_import="guardAssertion, " if "guardAssertion " in body else "",
                                all_slots="[" + ", ".join(slots.values()) + "]",
                                trace_statements=trace_statements, body=body,
                                replay_object=json.dumps(shlex.quote(str(path.parent)), ensure_ascii=False))

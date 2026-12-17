@@ -1,5 +1,7 @@
 props:
     payload: String = newString()
+    ret: Int = newInt()
 
 entry():
-    global.mailbox.deliver(self.payload)
+    self.ret = global.mailbox.deliver(self.payload)
+    self.ret = self.ret + 1

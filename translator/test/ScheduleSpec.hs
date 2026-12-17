@@ -2,24 +2,30 @@
 
 module ScheduleSpec (main) where
 
-import Prelude hiding ((==), (>=))
+import Prelude hiding ((==), (<), (>=))
+import Data.List (isInfixOf)
 import qualified Mailbox
 import qualified Main as Generated
-import Primitives.IntToken (IntToken, ProofResult(..), checkProof, ensure, newIntToken, refineBy, runProof, (==), (>=))
-import Verification.Paths (branch, checkTraces, forPaths, forSelectedPath)
+import Primitives.IntToken (IntToken, ProofResult(..), checkProof, ensure, newIntToken, refineBy, runProof, (==), (<), (>=))
+import Verification.Paths (branch, checkTraces, forPaths, forSelectedPath, guardAssertion)
 import qualified Worker
 
 main :: IO ()
 main = do
     (_, paths) <- checkTraces Nothing Generated.verification
-    case ([() | (_, [Proved]) <- paths], [() | (_, [Refuted _]) <- paths]) of
+    case ([() | (_, [Proved, Proved]) <- paths], [() | (_, [Refuted _, Proved]) <- paths]) of
         (_ : _, _ : _) -> pure ()
-        _ -> fail "The unlocked Mailbox should have both proved and refuted paths."
+        _ -> fail "The unlocked Mailbox should refute some paths only for the enabled assertion."
+    if any (isInfixOf "worker.spec:" . fst) paths
+        then fail "Writing a private property must not create a shared scheduling point."
+        else pure ()
     runProof $ do
         initial <- Generated.newGlobal
         forPaths (Generated.schedule [Generated.Worker0] initial) $ \onlyFirst ->
             case (onlyFirst.worker0.cursor, onlyFirst.worker1.cursor) of
-                (Worker.Done, Worker.At 0) -> pure ()
+                (Worker.Done, Worker.At 0) -> do
+                    ensure (onlyFirst.worker0.props.ret == initial.worker0.props.payload.len + 1)
+                    ensure (onlyFirst.worker1.props.ret == initial.worker1.props.ret)
                 _ -> error "Scheduling Worker0 should finish it without advancing Worker1."
         forPaths (Generated.schedule [Generated.Worker0, Generated.Worker1] initial) $ \both -> do
             case (both.worker0.cursor, both.worker1.cursor) of
@@ -31,7 +37,10 @@ main = do
             ensure (both.worker1.id == initial.worker1.id)
             ensure (both.worker0.props.payload == initial.worker0.props.payload)
             ensure (both.worker1.props.payload == initial.worker1.props.payload)
+            ensure (both.worker0.props.ret == initial.worker0.props.payload.len + 1)
+            ensure (both.worker1.props.ret == initial.worker1.props.payload.len + 1)
     branchChecks
+    conditionalChecks
     putStrLn "Schedule checks passed."
 
 branchChecks :: IO ()
@@ -56,3 +65,14 @@ branchChecks = do
     case unavailable of
         [Refuted _] -> pure ()
         _ -> fail ("Expected an undefined IF condition to fail: " ++ show unavailable)
+
+conditionalChecks :: IO ()
+conditionalChecks = do
+    results <- checkProof $ do
+        argument <- newIntToken
+        let (nonnegative, _) = refineBy (>= 0) argument
+        ensure (guardAssertion (argument >= 0) (nonnegative >= 0))
+        ensure (guardAssertion (argument < 0) (nonnegative >= 0))
+    case results of
+        [Proved, Refuted _] -> pure ()
+        _ -> fail ("A conditional assertion should require a defined assertion only when enabled: " ++ show results)
