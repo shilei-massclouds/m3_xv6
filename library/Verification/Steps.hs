@@ -9,7 +9,7 @@ import Primitives.ID (ID)
 import Primitives.IntToken (IntToken, Predicate)
 import Primitives.StringToken (StringToken)
 import Verification.Control (Effect(..))
-import Verification.Paths (Paths, branch, stopAtLimit, stopWaiting)
+import Verification.Paths (Paths, assertAt, branch, stopAtLimit, stopWaiting)
 
 data Cursor = At Int | Done deriving (Eq, Show)
 
@@ -41,6 +41,7 @@ data Step shared
     | Shared String (shared -> Frame -> (shared, Frame))
     | SharedControl String Int (shared -> Frame -> (shared, Frame, Effect))
     | Branch Int (Frame -> Predicate) Int Int
+    | Assert String (Frame -> Predicate)
     | Call Int [(String, Frame -> Value)] (Maybe String)
     | AtomicCall String Int [(String, Frame -> Value)] (Maybe String)
     | Return (Frame -> Value)
@@ -130,6 +131,9 @@ advance limit otherSteps program machine = case cursor machine of
             branch point (condition frame)
                 (continue (tick yes (frame : callers)))
                 (continue (tick no (frame : callers)))
+        Assert source condition -> do
+            assertAt source (condition frame)
+            continue (tick (pc + 1) (frame : callers))
         Call target values destination ->
             let callee = Frame (arguments frame values) (Just (pc + 1, destination)) Nothing
             in continue (tick target (callee : frame : callers))

@@ -307,6 +307,12 @@ class Compiler:
                     code = f"({VALUES[token][1]} (get \"return\" frame))"
                 self.emit(f"Return ({local_function(self.pack(token, code))})")
                 falls = False
+            elif line.text.startswith("ensures(") and line.text.endswith(")"):
+                token, code, _ = self.expression(expression(line, line.text[8:-1]), env, receiver, line)
+                if token != "Bool":
+                    raise line.error("ensures requires a Bool condition")
+                source = quoted(f"{line.path.name}:{line.number}")
+                self.emit(f"Assert {source} ({local_function('Atomic.asPredicate ' + code)})")
             elif line.text.startswith("NEXTHOP "):
                 self.call(expression(line, line.text[8:]), env, receiver, line, hop=True, result_type=result_type)
             else:

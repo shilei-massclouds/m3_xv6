@@ -2,6 +2,11 @@ export CABAL ?= cabal
 export CABAL_BUILDDIR ?= build/dist-newstyle
 export REPLAY REPLAY_FILE MAX_STEPS
 PYTHON ?= python3
+OBJ ?= fs/inode
+OBJ_KEY := $(patsubst $(CURDIR)/%,%,$(abspath $(OBJ)))
+OBJ_OUTPUT := $(if $(filter /%,$(OBJ_KEY)),external$(OBJ_KEY),$(OBJ_KEY))
+GENERATED_DIR := build/generated/$(OBJ_OUTPUT)
+OBJ_CABAL_ARGS = --project-file="$(GENERATED_DIR)/cabal.project" --builddir="$(abspath $(CABAL_BUILDDIR))/obj/$(OBJ_OUTPUT)"
 REPLAY_ARGS = $(if $(strip $(REPLAY)),--replay "$$REPLAY") \
               $(if $(strip $(REPLAY_FILE)),--replay-file "$$REPLAY_FILE") \
               $(if $(strip $(MAX_STEPS)),--max-steps "$$MAX_STEPS")
@@ -11,13 +16,13 @@ REPLAY_ARGS = $(if $(strip $(REPLAY)),--replay "$$REPLAY") \
 all: build
 
 build: translate
-	$(CABAL) build --builddir="$(CABAL_BUILDDIR)" exe:m3-xv6-proof
+	$(CABAL) build $(OBJ_CABAL_ARGS) exe:m3-xv6-proof
 
 run: translate
-	$(CABAL) run --builddir="$(CABAL_BUILDDIR)" m3-xv6-proof $(if $(strip $(REPLAY_ARGS)),-- $(REPLAY_ARGS))
+	$(CABAL) run $(OBJ_CABAL_ARGS) exe:m3-xv6-proof $(if $(strip $(REPLAY_ARGS)),-- $(REPLAY_ARGS))
 
 translate:
-	$(PYTHON) translator/translate.py fs build/generated
+	$(PYTHON) translator/translate.py "$(OBJ)" "$(GENERATED_DIR)" --executable-package
 
 test:
 	$(MAKE) -C library test

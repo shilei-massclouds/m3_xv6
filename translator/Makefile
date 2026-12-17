@@ -22,7 +22,7 @@ prepare-Schedule:
 	cd .. && $(PYTHON) translator/translate.py translator/test/schedule build/translator-test/schedule
 
 prepare-File:
-	cd .. && $(PYTHON) translator/translate.py fs build/generated
+	cd .. && $(PYTHON) translator/translate.py fs/file build/translator-test/file
 
 prepare-SpinLock:
 	cd .. && $(PYTHON) translator/translate.py translator/test/spinlock build/translator-test/spinlock

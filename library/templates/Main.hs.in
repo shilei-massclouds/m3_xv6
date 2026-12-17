@@ -6,7 +6,8 @@ module Main where
 import Prelude hiding ((==), (/=), (<), (<=), (>), (>=), id)
 import qualified Prelude
 import Control.Monad (unless)
-import Data.List (isPrefixOf)
+import Data.Function (on)
+import Data.List (isPrefixOf, nubBy, stripPrefix)
 import ${shared_type} (${shared_type}(..), new${shared_type})
 import Primitives.ID (ID, newID)
 import Primitives.IntToken
@@ -122,6 +123,18 @@ saveReplay trace = do
     hClose handle
     pure path
 
+printReplay :: Int -> String -> IO ()
+printReplay maxSteps trace = do
+    path <- saveReplay trace
+    putStrLn ("Replay: make run OBJ=" ++ ${replay_object} ++ " MAX_STEPS=" ++ show maxSteps
+        ++ " REPLAY_FILE='" ++ path ++ "'")
+
+failureSite :: String -> String
+failureSite trace = case reverse (words trace) of
+    lastDecision : _ | Just site <- stripPrefix "assert:" lastDecision ->
+        "Assertion failed at " ++ take (length site - length (":fail" :: String)) site
+    _ -> "Entry postcondition failed"
+
 verify :: Int -> Maybe [String] -> IO Bool
 verify maxSteps replay = do
     (setup, paths) <- checkTraces replay (verificationWithLimit maxSteps)
@@ -136,19 +149,18 @@ verify maxSteps replay = do
         ++ show (length failed) ++ " refuted, " ++ show incomplete ++ " incomplete, "
         ++ show (length stalled) ++ " stalled, "
         ++ show inconclusive ++ " inconclusive (step limit " ++ show maxSteps ++ ").")
-    case failed of
-        (trace, model) : _ -> do
+    case nubBy ((Prelude.==) `on` (failureSite . fst)) failed of
+        counterexamples@(_ : _) -> mapM_ (\(trace, model) -> do
+            putStrLn (failureSite trace)
             putStrLn "Counterexample interleaving (shared accesses):"
             mapM_ (putStrLn . ("  " ++)) (formatTrace trace)
             putStrLn ("Counterexample inputs (solver model): " ++ show model)
-            path <- saveReplay trace
-            putStrLn ("Replay: make run MAX_STEPS=" ++ show maxSteps ++ " REPLAY_FILE='" ++ path ++ "'")
+            printReplay maxSteps trace) counterexamples
         [] -> case stalled of
             trace : _ -> do
                 putStrLn "Waiting stalled: unfinished processes are BusyCheck; no Running process can continue."
                 mapM_ (putStrLn . ("  " ++)) (formatTrace trace)
-                path <- saveReplay trace
-                putStrLn ("Replay: make run MAX_STEPS=" ++ show maxSteps ++ " REPLAY_FILE='" ++ path ++ "'")
+                printReplay maxSteps trace
             [] -> pure ()
     unless (null setupFailures) (putStrLn ("Setup or IF guard checks failed: " ++ show setupFailures))
     pure (not (null paths) && null setupFailures && passed Prelude.== length paths)

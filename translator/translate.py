@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -377,11 +378,32 @@ def main_source(path, globals_, main_section, models, template):
                                get_slots=get_slots, set_slots=set_slots,
                                local_import="Local(..), " if models[process_type].props else "",
                                all_slots="[" + ", ".join(slots.values()) + "]",
-                               trace_statements=trace_statements, body=body)
+                               trace_statements=trace_statements, body=body,
+                               replay_object=json.dumps(shlex.quote(str(path.parent)), ensure_ascii=False))
     return main, shared[0], models[process_type]
 
 
-def translate(source_dir, output_dir, template_dir):
+def executable_package(output_dir, modules):
+    other_modules = ", ".join(sorted(set(modules) - {"Main"}))
+    (output_dir / "m3-xv6-generated.cabal").write_text(f"""cabal-version: 2.4
+name: m3-xv6-generated
+version: 0.1.0.0
+build-type: Simple
+
+executable m3-xv6-proof
+    main-is: Main.hs
+    other-modules: {other_modules}
+    build-depends: base >= 4.16 && < 5, directory >= 1.3 && < 1.4, m3-xv6-proof
+    default-language: Haskell2010
+    ghc-options: -Wall
+""", encoding="utf-8")
+    library = Path(__file__).resolve().parents[1] / "m3-xv6-proof.cabal"
+    executable = output_dir.resolve() / "m3-xv6-generated.cabal"
+    packages = ",\n          ".join(json.dumps(str(path), ensure_ascii=False) for path in (library, executable))
+    (output_dir / "cabal.project").write_text(f"packages: {packages}\n", encoding="utf-8")
+
+
+def translate(source_dir, output_dir, template_dir, build_executable=False):
     models = {}
     entry = source_dir / "__verify__.spec"
     if not entry.is_file():
@@ -443,6 +465,8 @@ def translate(source_dir, output_dir, template_dir):
         path = output_dir / f"{name}.hs"
         path.write_text(body, encoding="utf-8")
         print(path)
+    if build_executable:
+        executable_package(output_dir, outputs)
 
 
 def main():
@@ -450,9 +474,10 @@ def main():
     parser.add_argument("source_dir", type=Path)
     parser.add_argument("output_dir", type=Path)
     parser.add_argument("--templates", type=Path, default=Path(__file__).resolve().parents[1] / "library" / "templates")
+    parser.add_argument("--executable-package", action="store_true", help="emit Cabal files for the generated verifier")
     args = parser.parse_args()
     try:
-        translate(args.source_dir, args.output_dir, args.templates)
+        translate(args.source_dir, args.output_dir, args.templates, args.executable_package)
     except (SpecError, OSError) as error:
         print(error, file=sys.stderr)
         return 1

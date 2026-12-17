@@ -1,16 +1,19 @@
 # Spec translator
 
-Run `make translate` from the repository root to translate `fs/*.spec` and their
-referenced `sync/*.spec` models into `build/generated/`. The translator uses the
-Python 3.10+ standard library. `__verify__.spec` becomes `Main.hs`; other files
-use the type spelling declared in properties/globals, or an uppercase first
-letter when no spelling is declared. Thus `sync/spinlock.spec` becomes `SpinLock`.
-The Haskell entry point template is `library/templates/Main.hs.in`.
+Run `make` or `make build` from the repository root to translate and compile the
+selected spec. `make run` also executes the verifier; `make translate` only
+generates its sources and Cabal files. All four targets accept `OBJ=<directory>`
+and default to `OBJ=fs/inode`. For example, use `make run OBJ=fs/file` to verify
+the File model. `make test` uses its own fixtures independently of `OBJ`.
 
-`make` (or `make build`) translates and compiles. `make run` also executes the
-verifier. Run `make translate` before invoking Cabal directly to build it.
-The Cabal package and verifier executable are both named `m3-xv6-proof`, with
-the package definition in `m3-xv6-proof.cabal`.
+The translator reads `<OBJ>/__verify__.spec`, the other specs in that directory,
+and referenced `sync/*.spec` models. It uses the Python 3.10+ standard library.
+`__verify__.spec` becomes `Main.hs`; other files use the type spelling declared
+in properties/globals, or an uppercase first letter when no spelling is
+declared. Thus `sync/spinlock.spec` becomes `SpinLock`. The Haskell entry point
+template is `library/templates/Main.hs.in`. The generated verifier and its
+module list are isolated by object (for example, `build/generated/fs/inode/`)
+and use the shared library defined in `m3-xv6-proof.cabal`.
 
 ## Instructions and execution position
 
@@ -35,6 +38,12 @@ calculate with `offset`. Locals hold snapshots. Pure calculations, branches,
 calls and returns execute normally but do not introduce scheduling choices.
 Symbolic `IF` conditions explore both feasible arms. A statically false arm is
 omitted, which avoids expanding impossible spin retries.
+
+`ensures(predicate)` in a method checks the local values at that instruction.
+Read any shared fields into locals first. The check is not a scheduling point:
+execution continues where the assertion holds, while a feasible failure stops
+that path immediately and records the source location for replay. An `ensures`
+in `main()` still checks the entry spec's postcondition.
 
 ## Atomic operation registry
 
@@ -62,7 +71,7 @@ For a `NEXTHOP` to a registered method, the scheduling point occurs when it
 actually transfers control on return.
 
 Leave a type unregistered when verifying its methods against interleavings.
-`File.*` and `SpinLock.*` are absent from `fs/__verify__.spec`, so the verifier
+`File.*` and `SpinLock.*` are absent from `fs/file/__verify__.spec`, so the verifier
 continues exploring `File.write` and can schedule other threads while a lock
 acquisition waits.
 
@@ -115,7 +124,7 @@ needs NEXTHOP: swap_until itself pauses the instruction until a retry succeeds.
 A lock does not combine its critical section into one instruction. The
 scheduler still explores individual accesses inside it, including another
 process's failed acquire attempt between the holder's writes. The current
-`fs/file.spec` acquires the lock before reading content and offset, keeping
+`fs/file/file.spec` acquires the lock before reading content and offset, keeping
 the full read/compute/write sequence inside the critical section. The next
 successful writer therefore reads the previous writer's updated state.
 
@@ -123,8 +132,8 @@ successful writer therefore reads the previous writer's updated state.
 
 `make run` defaults to **48 instructions per path, summed across processes**.
 Use `make run MAX_STEPS=80` to change it, or `--max-steps 80` when invoking the
-executable. This counts shared accesses, pure calculations, branches, calls,
-NEXTHOP, returns and generated control jumps. It is not a count of spec lines
+executable. This counts shared accesses, pure calculations, branches, assertions,
+calls, NEXTHOP, returns and generated control jumps. It is not a count of spec lines
 or thread switches. It also bounds loops with no shared access. Finishing on
 the final allowed instruction succeeds; needing another instruction stops the
 path. A later START/JOIN uses the accumulated counts already in the processes.
@@ -137,8 +146,9 @@ If selected processes remain unfinished but all are BusyCheck, the path is
 reported as `stalled` (`WaitingStalled`) rather than completed or step-limited.
 Its postconditions are not evaluated. The first stalled trace is displayed and
 saved for replay when there is no postcondition counterexample.
-At 48 steps the current File example has 15 paths, all proved, with zero
-refuted, incomplete, stalled or inconclusive paths.
+At 48 steps the File example has 15 paths, all proved. The default Inode
+example intentionally refutes both a method assertion (unlocked writers can
+interfere) and the entry postcondition (failed writes are not accounted for).
 
 The verifier enumerates schedules in one executable. For each complete path,
 the solver checks whether assumptions and path conditions permit the
@@ -148,8 +158,8 @@ are not samples used to establish the proof.
 
 ## Counterexamples and replay
 
-For a refuted spec, the first counterexample displays shared accesses as spec
-statements. This excerpt is from the earlier File version that read offset
+For a refuted spec, the first counterexample at each failure site displays
+shared accesses as spec statements. This excerpt is from the earlier File version that read offset
 before acquiring the lock:
 
 ```text
@@ -164,7 +174,7 @@ and branch decisions. The solver model follows it. The complete decision trace
 is saved under `build/replays/`, one decision per line:
 
 ```text
-Replay: make run MAX_STEPS=48 REPLAY_FILE='build/replays/counterexample12345-0.replay'
+Replay: make run OBJ=fs/file MAX_STEPS=48 REPLAY_FILE='build/replays/counterexample12345-0.replay'
 ```
 
 Unique filenames preserve earlier replays. Git ignores these files and

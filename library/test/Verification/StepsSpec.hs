@@ -14,6 +14,7 @@ testCases =
     [ ("NEXTHOP is deferred, consumed once and preserves the caller", deferredHop)
     , ("atomic NEXTHOP suspends only when entered and returns to the caller", atomicHop)
     , ("all instructions count and exact-bound completion succeeds", instructionLimit)
+    , ("method assertions stop and replay failures at the statement", methodAssertion)
     , ("a loop without shared accesses is bounded", pureLoop)
     , ("BusyCheck preserves pc and locals without consuming steps", waitingState)
     , ("symbolic swap_until explores completion and waiting", symbolicWait)
@@ -100,6 +101,23 @@ instructionLimit = do
         error "Postconditions must not run on an unfinished path"
     if map snd complete Prelude.== [[Proved]] && map snd limited Prelude.== [[StepLimitReached 11]]
         then pure () else fail (show (complete, limited))
+
+methodAssertion :: IO ()
+methodAssertion = do
+    (_, paths) <- checkTraces Nothing verify
+    case paths of
+        [("assert:example.spec:3:pass", [Proved]), (trace, [Refuted _])]
+            | trace Prelude.== "assert:example.spec:3:fail" -> do
+                (_, replay) <- checkTraces (Just (words trace)) verify
+                if replay Prelude.== [(trace, [Refuted [("value", 0)]])]
+                    then pure () else fail (show replay)
+        _ -> fail (show paths)
+  where
+    verify = do
+        value <- onPath (input "value")
+        let steps = [Assert "example.spec:3" (const (value /= 0)), Return (const VUnit)]
+        _ <- runProgram 2 steps () (start 0 [])
+        pure [value /= 0]
 
 pureLoop :: IO ()
 pureLoop = do

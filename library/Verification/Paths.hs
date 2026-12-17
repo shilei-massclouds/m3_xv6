@@ -1,7 +1,7 @@
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 
 module Verification.Paths
-    ( Paths, Choice, branch, chooseStep, forPaths, forSelectedPath, onPath, checkTraces, stopAtLimit, stopWaiting
+    ( Paths, Choice, branch, assertAt, chooseStep, forPaths, forSelectedPath, onPath, checkTraces, stopAtLimit, stopWaiting
     ) where
 
 import Control.Monad.Trans.Cont (ContT(..))
@@ -37,8 +37,16 @@ onPath = Paths . lift . lift
 branch :: Int -> Predicate -> Paths result -> Paths result -> Paths result
 branch point (Predicate condition guard) yes no = do
     onPath (ensure (Predicate guard (SBV.literal True)))
-    decide (filter (\(_, feasible, _) -> SBV.unliteral feasible /= Just False)
-        [(branchName (point, 1), condition, yes), (branchName (point, 2), SBV.sNot condition, no)])
+    decide [(branchName (point, 1), condition, yes), (branchName (point, 2), SBV.sNot condition, no)]
+
+assertAt :: String -> Predicate -> Paths ()
+assertAt source (Predicate condition guard) = decide
+    [(label ++ ":pass", valid, pure ()), (label ++ ":fail", SBV.sNot valid, failure)]
+  where
+    label = "assert:" ++ source
+    valid = guard SBV..&& condition
+    failure = finishPath "Replay has unused decisions after a failed assertion" $ \trace ->
+        withProofLabel trace (ensure (Predicate (SBV.literal False) (SBV.literal True)))
 
 -- Terminate this path without executing the caller's postconditions.
 stopAtLimit :: Int -> Paths result
@@ -48,10 +56,13 @@ stopWaiting :: Paths result
 stopWaiting = stopPath WaitingStalled "Replay has unused decisions after waiting stalled"
 
 stopPath :: ProofResult -> String -> Paths result
-stopPath result message = Paths $ StateT $ \(Trace remaining trace) -> ContT $ \_ ->
+stopPath result message = finishPath message (`recordStopped` result)
+
+finishPath :: String -> (String -> Proof ()) -> Paths result
+finishPath message report = Paths $ StateT $ \(Trace remaining trace) -> ContT $ \_ ->
     case remaining of
         Just (_ : _) -> error message
-        _ -> recordStopped (unwords (reverse trace)) result
+        _ -> report (unwords (reverse trace))
 
 branchName :: Choice -> String
 branchName (point, arm) = "P" ++ show point ++ "B" ++ show arm
@@ -60,7 +71,7 @@ chooseStep :: [(String, Paths result)] -> Paths result
 chooseStep options = decide [(name, SBV.literal True, path) | (name, path) <- options]
 
 decide :: [(String, SBV.SBool, Paths result)] -> Paths result
-decide options = Paths $ StateT $ \(Trace selected trace) -> ContT $ \continue -> do
+decide alternatives = Paths $ StateT $ \(Trace selected trace) -> ContT $ \continue -> do
     let follow remaining (name, condition, Paths arm) =
             underPath condition (runContT (runStateT arm (Trace remaining (name : trace))) continue)
     case selected of
@@ -70,6 +81,7 @@ decide options = Paths $ StateT $ \(Trace selected trace) -> ContT $ \continue -
             _ -> error ("Invalid replay decision: " ++ selectedName ++ "; expected " ++ show names)
         Just [] -> error ("Replay is missing a decision; expected " ++ show names)
   where
+    options = filter (\(_, feasible, _) -> SBV.unliteral feasible /= Just False) alternatives
     names = [name | (name, _, _) <- options]
 
 checkTraces :: Maybe [String] -> Paths [Predicate] -> IO ([ProofResult], [(String, [ProofResult])])
