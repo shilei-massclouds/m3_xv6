@@ -49,10 +49,11 @@ def signature(section):
 
 
 class Compiler:
-    def __init__(self, root, models, points, parse_body, conditional, process=None, shared_name=None, atomic_types=None):
+    def __init__(self, root, models, points, parse_body, conditional, processes=(), shared_name=None, atomic_types=None):
         self.root, self.models, self.points = root, models, points
         self.parse_body, self.conditional = parse_body, conditional
-        self.process, self.shared_name = process, shared_name
+        self.processes, self.shared_name = processes, shared_name
+        self.entry_points = {}
         self.atomic_types = atomic_types or {}
         self.code, self.labels, self.methods, self.receivers = [], {}, {}, {}
         self.next_label = 0
@@ -88,9 +89,10 @@ class Compiler:
         self.code.append(instruction)
 
     def build(self):
-        if self.process:
-            env = {f"self.{prop.name}": (prop.type_name, f"prop_{prop.name}") for prop in self.process.props}
-            if self.block(self.parse_body(self.process.entry), env, None, "Unit"):
+        for process in self.processes:
+            self.entry_points[process.name] = len(self.code)
+            env = {f"self.{prop.name}": (prop.type_name, f"prop_{prop.name}") for prop in process.props}
+            if self.block(self.parse_body(process.entry), env, None, "Unit"):
                 self.emit("Return (\\_ -> VUnit)")
         for (path, _), (method, label) in self.methods.items():
             self.mark(label)

@@ -14,11 +14,55 @@ and includes the referenced `sync/*.spec` models. Imports are resolved relative
 to the importing file, and each imported spec is emitted once. It uses the
 Python 3.10+ standard library.
 `__verify__.spec` becomes `Main.hs`; other files use the type spelling declared
-in properties/globals, or an uppercase first letter when no spelling is
-declared. Thus `sync/spinlock.spec` becomes `SpinLock`. The Haskell entry point
+in properties, globals or process constructors, or capitalize the parts of the
+filename separated by underscores. Thus `sync/spinlock.spec` becomes `SpinLock`
+and `proc_writer.spec` becomes `ProcWriter`. The Haskell entry point
 template is `library/templates/Main.hs.in`. The generated verifier and its
 module list are isolated by object (for example, `build/generated/fs/inode/`)
 and use the shared library defined in `m3-xv6-proof.cabal`.
+
+## Independent verification scenarios
+
+The common entry can declare a shared initial state and a list of independent
+scenarios, as in `fs/file/__verify__.spec`:
+
+```text
+globals:
+    file: File = newFile()
+
+scenario:
+    race_writers
+```
+
+Each name selects `__verify__/<name>.spec`, containing a single `main()`.
+The entry's `atomic:` registry and `globals:` are shared by all scenarios.
+Every scenario starts from the same symbolic initial Global, not from the
+previous scenario's final state or path premises. Processes are constructed
+locally, for example:
+
+```text
+main():
+    let proc0 = newProcWriter()
+    let proc1 = newProcWriter()
+    START proc0, proc1
+    JOIN proc0, proc1
+    ensures(...)
+```
+
+Local processes are not fields of Global. START/JOIN selects the local process
+names, including processes of different types. JOIN makes their completed
+private properties available under the same names. A local process may only
+be started once. Each type has its own entry pc; all types share the immutable
+program for accessing the shared object. The scheduler threads the shared state
+and the private process machines separately.
+
+The translator builds one executable. A `scenario:<name>` decision at the
+start of the trace identifies the scenario for MapReduce and replay. The
+runner reports each scenario's path counts and the combined totals; every
+scenario must have reachable paths and every checked path must prove. A replay
+worker reconstructs the common symbolic initial state independently. The
+legacy `globals:` and `main():` form with global process fields remains
+supported for Inode and existing infrastructure fixtures.
 
 ## Instructions and execution position
 

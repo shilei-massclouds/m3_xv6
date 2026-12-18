@@ -77,6 +77,16 @@ def reduce_results(results: list[TaskResult]) -> dict[str, int]:
     return counts
 
 
+def path_summary(counts: dict[str, int], total: int) -> str:
+    checked = total - counts["Unreachable"]
+    inconclusive = counts["Inconclusive"] + counts["Unreachable"]
+    return (
+        f"{checked} checked, {counts['Proved']} proved, "
+        f"{counts['Refuted']} refuted, {counts['Incomplete']} incomplete, "
+        f"{counts['Stalled']} stalled, {inconclusive} inconclusive"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run generated verification paths as independent workers")
     parser.add_argument("--executable", type=Path, required=True)
@@ -119,13 +129,16 @@ def main() -> int:
 
     counts = reduce_results(results)
     elapsed = time.monotonic() - started
-    checked = len(results) - counts["Unreachable"]
-    inconclusive = counts["Inconclusive"] + counts["Unreachable"]
     limit = "default" if args.max_steps is None else str(args.max_steps)
+    scenarios: dict[str, list[TaskResult]] = {}
+    for trace, result in zip(traces, results):
+        name = trace.partition(" ")[0]
+        if name.startswith("scenario:"):
+            scenarios.setdefault(name.removeprefix("scenario:"), []).append(result)
+    for name, scenario_results in scenarios.items():
+        print(f"Scenario {name}: {path_summary(reduce_results(scenario_results), len(scenario_results))}.")
     print(
-        f"Paths: {checked} checked, {counts['Proved']} proved, "
-        f"{counts['Refuted']} refuted, {counts['Incomplete']} incomplete, "
-        f"{counts['Stalled']} stalled, {inconclusive} inconclusive "
+        f"Paths: {path_summary(counts, len(results))} "
         f"(step limit {limit}). Elapsed: {elapsed:.3f}s."
     )
     print(f"MapReduce: {len(results)} tasks, jobs {args.jobs}.")

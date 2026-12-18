@@ -53,7 +53,7 @@ class Conditional:
 def module_name(path):
     if path.stem == "__verify__":
         return "Main"
-    name = path.stem[:1].upper() + path.stem[1:]
+    name = "".join(part[:1].upper() + part[1:] for part in path.stem.split("_"))
     if not re.fullmatch(r"[A-Z][A-Za-z0-9_]*", name) or name == "Main":
         raise SpecError(f"{path}: invalid or reserved module name: {name}")
     return name
@@ -108,7 +108,8 @@ def render(expr, line, bindings, process_props=None):
         return value
     if kind == "field":
         base = terms[0]
-        if (process_props and base.kind == "field" and base.children == (Expr("name", "global"),)
+        if (process_props and (base.kind == "name" or
+                base.kind == "field" and base.children == (Expr("name", "global"),))
                 and value in process_props.get(base.value, ())):
             return f"{sub(base)}.props.{value}"
         return f"{sub(base)}.{value}"
@@ -194,8 +195,8 @@ def parse_method_body(section):
     return statements
 
 
-def object_source(spec, models, points, process=None, shared=None, atomic_types=None):
-    compiler = Compiler(spec, models, points, parse_method_body, Conditional, process,
+def object_source(spec, models, points, processes=(), shared=None, atomic_types=None):
+    compiler = Compiler(spec, models, points, parse_method_body, Conditional, processes,
                         shared.name if shared else None, atomic_types)
     code = compiler.build()
     methods = []
@@ -232,10 +233,10 @@ def object_source(spec, models, points, process=None, shared=None, atomic_types=
             + f"{record(spec.name, members)}\n\nnew{spec.name} :: Proof {spec.name}\nnew{spec.name} = do\n"
             + f"    identity <- newID\n{initializers}    pure {spec.name} {{{fields_text}}}\n\n"
             + f"program :: [Step {spec.name}]\nprogram =\n    {code}\n\n"
-            + "\n".join(methods))
+            + "\n".join(methods)), compiler.entry_points
 
 
-def process_source(spec, shared, models):
+def process_source(spec, shared, models, entry_point):
     for prop in spec.props:
         if prop.type_name not in VALUES or prop.type_name == "Unit":
             raise prop.line.error("process properties must be primitive values")
@@ -275,28 +276,30 @@ completeProc proc final = proc {{machine = final{completed_props}}}
 new{spec.name} :: Proof {spec.name}
 new{spec.name} = do
     identity <- newID
-{initializers}    pure {spec.name} {{id = identity, steps = {shared.type_name}.program, machine = start 0 [{bindings}], props = {initial_local}}}
+{initializers}    pure {spec.name} {{id = identity, steps = {shared.type_name}.program, machine = start {entry_point} [{bindings}], props = {initial_local}}}
 """
 
 
-def scheduled_targets(line, keyword, slots):
+def scheduled_targets(line, keyword, slots, local=False):
     result = []
     for target in line.text.removeprefix(keyword + " ").split(","):
-        match = re.fullmatch(r"global\.([a-z][A-Za-z0-9_]*)", target.strip())
+        match = re.fullmatch(r"([a-z][A-Za-z0-9_]*)" if local else r"global\.([a-z][A-Za-z0-9_]*)", target.strip())
         if not match or match[1] not in slots or slots[match[1]] in result:
             raise line.error(f"invalid or duplicate process: {target.strip()}")
         result.append(slots[match[1]])
     return result
 
 
-def main_body(section, processes, slots, shared, shared_model, models):
+def main_body(section, processes, slots, shared, shared_model, models, local=False):
     process_props = {name: {prop.name for prop in spec.props} for name, spec in processes.items()}
     called_types = set()
     version = 0
     bindings = {"global": "global0"}
     local_versions = {}
-    body = ["    global0 <- onPath newGlobal"]
+    body = []
     assertions = []
+    local_processes = {}
+    started = set()
 
     def field_path(expr, line):
         if expr.kind != "field":
@@ -364,25 +367,56 @@ def main_body(section, processes, slots, shared, shared_model, models):
                 raise line.error("expected a local binding with let")
             name, source = match.groups()
             expr = expression(line, source)
+            if name in local_processes:
+                raise line.error(f"cannot rebind a process: {name}")
             local_versions[name] = local_versions.get(name, 0) + 1
             generated = f"value{local_versions[name]}_{name}"
-            if expr.kind == "call" and expr.children[0].kind == "field":
+            constructor = re.fullmatch(r"new([A-Z][A-Za-z0-9_]*)\s*\(\s*\)", source)
+            process = models.get(constructor[1]) if constructor else None
+            if process is not None and process.entry is not None:
+                if not local:
+                    raise line.error("local processes require a shared-only globals section")
+                local_processes[name] = process
+                process_props[name] = {prop.name for prop in process.props}
+                body.append(f"    {generated} <- onPath {process.name}.new{process.name}")
+            elif expr.kind == "name" and expr.value in local_processes:
+                raise line.error("use the original process name instead of a process alias")
+            elif expr.kind == "call" and expr.children[0].kind == "field":
                 emit_call(line, expr, generated)
             else:
                 value = render(expr, line, bindings, process_props)
                 body.append(f"    let {generated} = {value}")
             bindings[name] = generated
         elif text.startswith("START "):
-            targets = scheduled_targets(line, "START", slots)
+            available = {name: name for name in local_processes} if local else slots
+            targets = scheduled_targets(line, "START", available, local)
             join = next(lines, None)
             if join is None or not join.text.startswith("JOIN "):
                 raise line.error("START must be followed immediately by JOIN")
-            if set(targets) != set(scheduled_targets(join, "JOIN", slots)):
+            if set(targets) != set(scheduled_targets(join, "JOIN", available, local)):
                 raise join.error("START and JOIN must target the same processes")
             current = bindings["global"]
             version += 1
-            bindings["global"] = f"global{version}"
-            body.append(f"    global{version} <- scheduleWithLimit maxSteps [{', '.join(targets)}] {current}")
+            updated_global = f"_global{version}" if local else f"global{version}"
+            bindings["global"] = updated_global
+            if local:
+                if started.intersection(targets):
+                    raise line.error("a process may only be started once")
+                started.update(targets)
+                members = ", ".join(f"({json.dumps(name)}, ScheduledProc {value}.id {value}.steps {value}.machine)"
+                                    for name in local_processes for value in [bindings[name]])
+                labels = ", ".join(map(json.dumps, targets))
+                scheduled = f"scheduled{version}"
+                body.append(f"    {scheduled} <- scheduleWithLimit maxSteps [{labels}] (ScheduleState {current} [{members}])")
+                body.append(f"    let {updated_global} = {scheduled}.sharedGlobal")
+                for name in targets:
+                    local_versions[name] += 1
+                    generated = f"_value{local_versions[name]}_{name}"
+                    body.append(f"    let {generated} = {local_processes[name].name}.completeProc {bindings[name]} "
+                                f"(getProc {json.dumps(name)} {scheduled}).machine")
+                    bindings[name] = generated
+            else:
+                body.append(f"    {updated_global} <- scheduleWithLimit maxSteps [{', '.join(targets)}] {current}")
         elif match := re.match(r"(ensures(?:_when)?)\(", text):
             name = match[1]
             call = expression(line)
@@ -400,7 +434,7 @@ def main_body(section, processes, slots, shared, shared_model, models):
         else:
             raise line.error("unsupported statement in main()")
     body.append(f"    pure [{', '.join(assertions)}]")
-    return "\n".join(body), called_types
+    return "\n".join(body), called_types, local_processes
 
 
 def verification_sections(path):
@@ -409,9 +443,25 @@ def verification_sections(path):
     if blocks and blocks[0].header.text == "atomic:":
         atomic = blocks[0].flat_body()
         blocks = blocks[1:]
-    if [block.header.text for block in blocks] != ["globals:", "main():"]:
-        raise SpecError(f"{path}: expected optional atomic section, globals, then main()")
-    return atomic, fields(blocks[0]), blocks[1]
+    if [block.header.text for block in blocks] == ["globals:", "main():"]:
+        return atomic, fields(blocks[0]), [(None, blocks[1])]
+    if [block.header.text for block in blocks] != ["globals:", "scenario:"]:
+        raise SpecError(f"{path}: expected optional atomic section, globals, then main() or scenario")
+    scenarios = []
+    names = set()
+    for line in blocks[1].flat_body():
+        name = line.text
+        if not re.fullmatch(r"[a-z][A-Za-z0-9_]*", name) or name in names:
+            raise line.error(f"invalid or duplicate scenario: {name}")
+        names.add(name)
+        source = path.parent / "__verify__" / f"{name}.spec"
+        scene = sections(source)
+        if [block.header.text for block in scene] != ["main():"]:
+            raise SpecError(f"{source}: expected a single main() section")
+        scenarios.append((name, scene[0]))
+    if not scenarios:
+        raise blocks[1].header.error("expected at least one scenario")
+    return atomic, fields(blocks[0]), scenarios
 
 
 def atomic_registry(lines, models):
@@ -454,7 +504,63 @@ def atomic_registry(lines, models):
     return registered
 
 
-def main_source(path, globals_, main_section, models, template, replay_object):
+def local_scheduler(shared):
+    return f"""type ProcSlot = String
+
+data ScheduledProc = ScheduledProc {{id :: ID, steps :: [VM.Step {shared.type_name}], machine :: VM.Machine}}
+
+data ScheduleState = ScheduleState {{sharedGlobal :: Global, processes :: [(ProcSlot, ScheduledProc)]}}
+
+getProc :: ProcSlot -> ScheduleState -> ScheduledProc
+getProc slot state = maybe (error ("Unknown process: " ++ slot)) Prelude.id (lookup slot state.processes)
+
+setProc :: ProcSlot -> ScheduledProc -> ScheduleState -> ScheduleState
+setProc slot proc state = state {{processes = [(name, if name Prelude.== slot then proc else previous) | (name, previous) <- state.processes]}}
+
+schedulerSlots :: ScheduleState -> [ProcSlot]
+schedulerSlots state = map fst state.processes
+
+slotName :: ProcSlot -> String
+slotName = Prelude.id
+
+getShared :: ScheduleState -> {shared.type_name}
+getShared state = state.sharedGlobal.{shared.name}
+
+setShared :: {shared.type_name} -> ScheduleState -> ScheduleState
+setShared object state = state {{sharedGlobal = state.sharedGlobal {{{shared.name} = object}}}}
+
+finishProc :: ScheduledProc -> VM.Machine -> ScheduledProc
+finishProc proc final = proc {{machine = final}}"""
+
+
+def legacy_scheduler(shared, process_type, slots):
+    get_slots = "\n".join(f"getProc {slot} global = global.{name}" for name, slot in slots.items())
+    set_slots = "\n".join(f"setProc {slot} proc global = global {{{name} = proc}}" for name, slot in slots.items())
+    return f"""data ProcSlot = {' | '.join(slots.values())} deriving (Show)
+
+getProc :: ProcSlot -> Global -> {process_type}
+{get_slots}
+
+setProc :: ProcSlot -> {process_type} -> Global -> Global
+{set_slots}
+
+allSlots :: [ProcSlot]
+allSlots = [{', '.join(slots.values())}]
+
+schedulerSlots :: Global -> [ProcSlot]
+schedulerSlots _ = allSlots
+
+slotName :: ProcSlot -> String
+slotName = show
+
+getShared :: Global -> {shared.type_name}
+getShared global = global.{shared.name}
+
+setShared :: {shared.type_name} -> Global -> Global
+setShared object global = global {{{shared.name} = object}}"""
+
+
+def main_source(path, globals_, scenarios, models, template, replay_object):
     for field in globals_:
         if field.type_name not in models:
             raise field.line.error(f"unknown model: {field.type_name}")
@@ -464,25 +570,54 @@ def main_source(path, globals_, main_section, models, template, replay_object):
     shared = [field for field in globals_ if models[field.type_name].entry is None]
     processes = {field.name: models[field.type_name] for field in globals_ if models[field.type_name].entry is not None}
     process_types = {spec.name for spec in processes.values()}
-    if len(shared) != 1 or len(process_types) != 1:
-        raise SpecError(f"{path}: expected one shared object and one process type in globals")
-    process_type = next(iter(process_types))
+    if len(shared) != 1 or len(process_types) > 1:
+        raise SpecError(f"{path}: expected one shared object and at most one global process type")
+    local = not processes
+    if scenarios[0][0] is not None and not local:
+        raise SpecError(f"{path}: scenario globals must not contain processes")
     slots = {name: name[:1].upper() + name[1:] for name in processes}
     members = ["id :: ID"] + [f"{field.name} :: {field.type_name}" for field in globals_]
     initializers = "\n".join(f"    initial_{field.name} <- new{field.type_name}" for field in globals_)
     assignments = ", ".join(["id = identity", *(f"{field.name} = initial_{field.name}" for field in globals_)])
-    get_slots = "\n".join(f"getProc {slot} global = global.{name}" for name, slot in slots.items())
-    set_slots = "\n".join(f"setProc {slot} proc global = global {{{name} = proc}}" for name, slot in slots.items())
+    shared_field = shared[0]
+    scene_bodies, called_types, trace_slots = [], set(), set(slots.values())
+    for name, section in scenarios:
+        body, calls, local_processes = main_body(section, processes, slots, shared_field,
+                                                models[shared_field.type_name], models, local)
+        scene_bodies.append((name, body))
+        called_types.update(calls)
+        process_types.update(spec.name for spec in local_processes.values())
+        trace_slots.update(local_processes)
+    if local:
+        process_import = "".join(f"import qualified {name}\n" for name in sorted(process_types))
+        scheduler = local_scheduler(shared_field)
+        scheduler_state, complete_proc = "ScheduleState", "finishProc"
+    else:
+        process_type = next(iter(process_types))
+        local_import = "Local(..), " if models[process_type].props else ""
+        process_import = (f"import {process_type} ({local_import}{process_type}(..), completeProc, new{process_type})\n")
+        scheduler = legacy_scheduler(shared_field, process_type, slots)
+        scheduler_state, complete_proc = "Global", "completeProc"
+
+    scenario_functions = ""
+    body = "    global0 <- onPath newGlobal\n"
+    if scene_bodies[0][0] is None:
+        body += scene_bodies[0][1]
+    else:
+        alternatives = ",\n        ".join(f'({json.dumps("scenario:" + name)}, scenario_{name} maxSteps global0)'
+                                        for name, _ in scene_bodies)
+        body += f"    chooseStep\n        [ {alternatives}\n        ]"
+        scenario_functions = "\n\n".join(f"scenario_{name} :: Int -> Global -> Paths [Predicate]\n"
+                                          f"scenario_{name} {'maxSteps' if 'maxSteps' in scene_body else '_maxSteps'} "
+                                          f"{'global0' if 'global0' in scene_body else '_global0'} = do\n{scene_body}"
+                                          for name, scene_body in scene_bodies)
     trace_statements = ",\n      ".join(
         f"({json.dumps(f'{slot}:{line.path.name}:{line.number}:')}, "
         f"{json.dumps(f'{slot}: {line.text}  ({line.path.name}:{line.number})', ensure_ascii=False)})"
-        for slot in slots.values()
+        for slot in sorted(trace_slots)
         for spec in models.values()
         for method in (spec.methods if spec.entry is None else [spec.entry])
         for line in method.body)
-    shared_field = shared[0]
-    body, called_types = main_body(main_section, processes, slots, shared_field,
-                                   models[shared_field.type_name], models)
     imports = []
     if shared_field.type_name in called_types:
         imports.append(f"import qualified {shared_field.type_name} as SharedObject")
@@ -491,15 +626,15 @@ def main_source(path, globals_, main_section, models, template, replay_object):
     shared_import = "\n".join(imports) + ("\n" if imports else "")
     main = template.substitute(shared_type=shared_field.type_name, shared_field=shared_field.name,
                                shared_method_import=shared_import,
-                               process_type=process_type, global_record=record("Global", members),
-                               initializers=initializers, assignments=assignments, slots=" | ".join(slots.values()),
-                               get_slots=get_slots, set_slots=set_slots,
-                               local_import="Local(..), " if models[process_type].props else "",
-                               guard_import="guardAssertion, " if "guardAssertion " in body else "",
-                               all_slots="[" + ", ".join(slots.values()) + "]",
+                               process_import=process_import, global_record=record("Global", members),
+                               initializers=initializers, assignments=assignments,
+                               scheduler_declarations=scheduler, scheduler_state=scheduler_state,
+                               complete_proc=complete_proc, scenario_functions=scenario_functions,
+                               scenario_names=json.dumps([name for name, _ in scene_bodies if name is not None]),
+                               guard_import="guardAssertion, " if "guardAssertion " in body + scenario_functions else "",
                                trace_statements=trace_statements, body=body,
                                replay_object=json.dumps(shlex.quote(str(replay_object)), ensure_ascii=False))
-    return main, shared_field, models[process_type]
+    return main, shared_field, [models[name] for name in sorted(process_types)]
 
 
 def executable_package(output_dir, modules):
@@ -553,12 +688,19 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
     models = {}
     if not entry.is_file():
         raise SpecError(f"{entry}: missing entry spec")
-    atomic_lines, globals_, main_section = verification_sections(entry)
+    atomic_lines, globals_, scenarios = verification_sections(entry)
+    scene_paths = {section.header.path for _, section in scenarios}
+    local_types = {
+        match[1]
+        for _, section in scenarios for line in section.flat_body()
+        if (match := re.fullmatch(r"let\s+[a-z][A-Za-z0-9_]*\s*=\s*new([A-Z][A-Za-z0-9_]*)\s*\(\s*\)", line.text))
+        and f"new{match[1]}" not in CONSTRUCTORS
+    }
     library_specs = Path(__file__).resolve().parents[1] / "sync"
-    paths = discover_specs([entry, *sorted(source_dir.glob("*.spec")),
+    paths = discover_specs([entry, *sorted(scene_paths), *sorted(source_dir.glob("*.spec")),
                             *sorted(library_specs.glob("*.spec"))])
     for path in paths:
-        if path == entry:
+        if path == entry or path in scene_paths:
             continue
         name = module_name(path)
         if name == "Main":
@@ -567,7 +709,7 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
             raise SpecError(f"{path}: duplicate module name: {name}")
         models[name] = model(path, name)
     # A spec's declared type spelling is authoritative, e.g. spinlock.spec -> SpinLock.
-    requested = {field.type_name for field in globals_}
+    requested = {field.type_name for field in globals_} | local_types
     requested.update(prop.type_name for spec in models.values() for prop in spec.props)
     renamed = {}
     for name, spec in models.items():
@@ -583,7 +725,7 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
         renamed[canonical] = replace(spec, name=canonical)
     models = renamed
     atomic_types = atomic_registry(atomic_lines, models)
-    needed = {field.type_name for field in globals_}
+    needed = {field.type_name for field in globals_} | local_types
     todo = list(needed)
     while todo:
         name = todo.pop()
@@ -595,13 +737,19 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
                 todo.append(prop.type_name)
     models = {name: spec for name, spec in models.items() if name in needed}
     template = Template((template_dir / "Main.hs.in").read_text(encoding="utf-8"))
-    main, shared, process = main_source(entry, globals_, main_section, models, template, source_dir)
+    main, shared, processes = main_source(entry, globals_, scenarios, models, template, source_dir)
     points = {line: number for number, line in enumerate(
         (line for spec in models.values() for method in [*spec.methods, *([spec.entry] if spec.entry else [])] for line in method.body
          if re.fullmatch(r"IF\s+(.+):", line.text) or re.search(r"\.swap_until\s*\(", line.text)), 1)}
-    outputs = {name: process_source(spec, shared, models) if spec.entry is not None else object_source(
-                   spec, models, points, process if name == shared.type_name else None, shared, atomic_types)
-               for name, spec in models.items()}
+    outputs = {}
+    entry_points = {}
+    for name, spec in models.items():
+        if spec.entry is None:
+            outputs[name], entries = object_source(spec, models, points,
+                                                   processes if name == shared.type_name else (), shared, atomic_types)
+            entry_points.update(entries)
+    for process in processes:
+        outputs[process.name] = process_source(process, shared, models, entry_points[process.name])
     outputs["Main"] = main
     output_dir.mkdir(parents=True, exist_ok=True)
     for name, body in outputs.items():

@@ -13,8 +13,7 @@ ${shared_method_import}import Primitives.ID (ID, newID)
 import Primitives.IntToken
 import qualified Primitives.AtomicBool as Atomic
 import qualified Primitives.StringToken as Strings
-import ${process_type} (${local_import}${process_type}(..), completeProc, new${process_type})
-import System.Directory (createDirectoryIfMissing)
+${process_import}import System.Directory (createDirectoryIfMissing)
 import System.Environment (getArgs)
 import System.Exit (die, exitFailure)
 import System.IO (hClose, hPutStr, openTempFile)
@@ -34,51 +33,42 @@ newGlobal = do
 ${initializers}
     pure Global {${assignments}}
 
-data ProcSlot = ${slots} deriving (Show)
-
-getProc :: ProcSlot -> Global -> ${process_type}
-${get_slots}
-
-setProc :: ProcSlot -> ${process_type} -> Global -> Global
-${set_slots}
+${scheduler_declarations}
 
 data Pending = Pending ProcSlot String (Control.Current -> ${shared_type} -> Paths (${shared_type}, VM.Machine, VM.Notification))
 
-allSlots :: [ProcSlot]
-allSlots = ${all_slots}
+executedSteps :: ${scheduler_state} -> Int
+executedSteps global = sum [VM.schedulerSteps (getProc slot global).machine | slot <- schedulerSlots global]
 
-executedSteps :: Global -> Int
-executedSteps global = sum [VM.schedulerSteps (getProc slot global).machine | slot <- allSlots]
-
-prepare :: Int -> ProcSlot -> Global -> Paths (Global, [Pending])
+prepare :: Int -> ProcSlot -> ${scheduler_state} -> Paths (${scheduler_state}, [Pending])
 prepare maxSteps slot global = do
     let current = getProc slot global
         otherSteps = executedSteps global - VM.schedulerSteps current.machine
     progress <- VM.advance maxSteps otherSteps current.steps current.machine
     case progress of
         VM.Blocked _ -> pure (global, [])
-        VM.Completed nextMachine -> pure (setProc slot (completeProc current nextMachine) global, [])
+        VM.Completed nextMachine -> pure (setProc slot (${complete_proc} current nextMachine) global, [])
         VM.Suspended label nextMachine access ->
             pure (setProc slot (current {machine = nextMachine}) global, [Pending slot label access])
 
-wakeBusy :: Global -> Global
-wakeBusy global = foldr wakeProc global allSlots
+wakeBusy :: ${scheduler_state} -> ${scheduler_state}
+wakeBusy global = foldr wakeProc global (schedulerSlots global)
   where
     wakeProc slot updated =
         let proc = getProc slot updated
         in setProc slot (proc {machine = VM.wake proc.machine}) updated
 
-commit :: Pending -> Global -> Paths Global
+commit :: Pending -> ${scheduler_state} -> Paths ${scheduler_state}
 commit (Pending slot _ access) global = do
     let proc = getProc slot global
-    (updated, nextMachine, notification) <- access (Control.withCurrent proc.id) global.${shared_field}
-    let afterAccess = setProc slot (proc {machine = nextMachine}) (global {${shared_field} = updated})
+    (updated, nextMachine, notification) <- access (Control.withCurrent proc.id) (getShared global)
+    let afterAccess = setProc slot (proc {machine = nextMachine}) (setShared updated global)
     pure (if notification Prelude.== VM.Broadcast then wakeBusy afterAccess else afterAccess)
 
-schedule :: [ProcSlot] -> Global -> Paths Global
+schedule :: [ProcSlot] -> ${scheduler_state} -> Paths ${scheduler_state}
 schedule = scheduleWithLimit VM.defaultMaxSteps
 
-scheduleWithLimit :: Int -> [ProcSlot] -> Global -> Paths Global
+scheduleWithLimit :: Int -> [ProcSlot] -> ${scheduler_state} -> Paths ${scheduler_state}
 scheduleWithLimit maxSteps slots = explore
   where
     prepareAll [] global = pure (global, [])
@@ -95,7 +85,7 @@ scheduleWithLimit maxSteps slots = explore
                 [] -> stopWaiting
                 _ | executedSteps global Prelude.>= maxSteps -> stopAtLimit maxSteps
                   | otherwise -> chooseStep
-                        [(show slot ++ ":" ++ label, commit access global >>= explore)
+                        [(slotName slot ++ ":" ++ label, commit access global >>= explore)
                         | access@(Pending slot label _) <- pending]
 
 verification :: Paths [Predicate]
@@ -104,6 +94,18 @@ verification = verificationWithLimit VM.defaultMaxSteps
 verificationWithLimit :: Int -> Paths [Predicate]
 verificationWithLimit maxSteps = do
 ${body}
+
+${scenario_functions}
+scenarioNames :: [String]
+scenarioNames = ${scenario_names}
+
+scenarioName :: String -> Maybe String
+scenarioName trace = case words trace of
+    token : _ -> stripPrefix "scenario:" token
+    _ -> Nothing
+
+missingScenarios :: [String] -> [String]
+missingScenarios traces = filter (\name -> Just name `notElem` map scenarioName traces) scenarioNames
 
 traceStatements :: [(String, String)]
 traceStatements =
@@ -133,12 +135,14 @@ printReplay maxSteps trace = do
         ++ " REPLAY_FILE='" ++ path ++ "'")
 
 failureSite :: String -> String
-failureSite trace = case reverse (words trace) of
-    lastDecision : _
-        | Just site <- stripPrefix "assert:" lastDecision
-        , ":fail" `isSuffixOf` site ->
-        "Assertion failed at " ++ take (length site - length (":fail" :: String)) site
-    _ -> "Entry postcondition failed"
+failureSite trace = maybe "" (++ ": ") (scenarioName trace) ++ siteMessage
+  where
+    siteMessage = case reverse (words trace) of
+        lastDecision : _
+            | Just site <- stripPrefix "assert:" lastDecision
+            , ":fail" `isSuffixOf` site ->
+            "Assertion failed at " ++ take (length site - length (":fail" :: String)) site
+        _ -> "Entry postcondition failed"
 
 verify :: Int -> Maybe [String] -> IO Bool
 verify maxSteps replay = do
@@ -153,6 +157,9 @@ verify maxSteps replay = do
         stalled = [trace | (trace, results) <- paths, WaitingStalled `elem` results]
         inconclusive = length paths - passed - length failed - incomplete - length stalled
         setupFailures = filter (Prelude./= Proved) setup
+        missing = case replay of
+            Nothing -> missingScenarios (map fst paths)
+            Just _ -> []
     putStrLn ("Paths: " ++ show (length paths) ++ " checked, " ++ show passed ++ " proved, "
         ++ show (length failed) ++ " refuted, " ++ show incomplete ++ " incomplete, "
         ++ show (length stalled) ++ " stalled, "
@@ -172,11 +179,14 @@ verify maxSteps replay = do
                 printReplay maxSteps trace
             [] -> pure ()
     unless (null setupFailures) (putStrLn ("Setup or IF guard checks failed: " ++ show setupFailures))
-    pure (not (null paths) && null setupFailures && passed Prelude.== length paths)
+    unless (null missing) (putStrLn ("Scenarios without reachable paths: " ++ show missing))
+    pure (not (null paths) && null setupFailures && null missing && passed Prelude.== length paths)
 
 listTasks :: Int -> IO ()
 listTasks maxSteps = do
     tasks <- traceTasks (verificationWithLimit maxSteps)
+    let missing = missingScenarios tasks
+    unless (null missing) (die ("Scenarios without reachable paths: " ++ show missing))
     mapM_ putStrLn tasks
 
 main :: IO ()
