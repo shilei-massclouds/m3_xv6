@@ -10,7 +10,9 @@ globals:
 
 main():
     let old_size = global.inode.size()
+    global.inode.lock.acquire()
     let old_content = global.inode.read(0, old_size)
+    global.inode.lock.release()
     let offset0 = global.proc0.offset
     let offset1 = global.proc1.offset
     let msg0 = global.proc0.msg
@@ -24,7 +26,9 @@ main():
     let ret0 = global.proc0.ret
     let ret1 = global.proc1.ret
     let new_size = global.inode.size()
+    global.inode.lock.acquire()
     let new_content = global.inode.read(0, new_size)
+    global.inode.lock.release()
 
     ensures_when(
         ret0 > 0 && ret1 > 0,

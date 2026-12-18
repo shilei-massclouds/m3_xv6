@@ -289,42 +289,71 @@ def scheduled_targets(line, keyword, slots):
     return result
 
 
-def main_body(section, processes, slots, shared, shared_model):
+def main_body(section, processes, slots, shared, shared_model, models):
     process_props = {name: {prop.name for prop in spec.props} for name, spec in processes.items()}
-    shared_receiver = Expr("field", shared.name, (Expr("name", "global"),))
-    methods = {method.name: method for method in map(signature, shared_model.methods)}
-    calls_shared = False
+    called_types = set()
     version = 0
     bindings = {"global": "global0"}
     local_versions = {}
     body = ["    global0 <- onPath newGlobal"]
     assertions = []
 
+    def field_path(expr, line):
+        if expr.kind != "field":
+            raise line.error("expected a field or method on global")
+        if expr.children == (Expr("name", "global"),):
+            return [expr.value]
+        return [*field_path(expr.children[0], line), expr.value]
+
+    def resolve_receiver(path, line):
+        if not path or path[0] != shared.name:
+            raise line.error(f"expected a method on global.{shared.name}")
+        model = shared_model
+        for field in path[1:]:
+            prop = next((prop for prop in model.props if prop.name == field), None)
+            if prop is None or prop.type_name not in models:
+                raise line.error(f"unknown property: {'.'.join(path)}")
+            model = models[prop.type_name]
+        return model
+
+    def receiver_expression(current, path):
+        return ".".join([current, *path])
+
+    def update_expression(current, path, value):
+        field, *rest = path
+        if rest:
+            nested = update_expression(f"{current}.{field}", rest, value)
+        else:
+            nested = value
+        return f"{current} {{{field} = {nested}}}"
+
     def emit_call(line, expr, destination=None):
-        nonlocal calls_shared, version
+        nonlocal version
         if expr.kind != "call" or expr.children[0].kind != "field":
             raise line.error("expected a shared object method call")
         callee, *args = expr.children
-        if callee.children != (shared_receiver,):
-            raise line.error(f"expected a method on global.{shared.name}")
+        receiver_path = field_path(callee.children[0], line)
+        receiver_model = resolve_receiver(receiver_path, line)
+        methods = {method.name: method for method in map(signature, receiver_model.methods)}
         method = methods.get(callee.value)
         if method is None:
-            raise line.error(f"unknown method: global.{shared.name}.{callee.value}")
+            raise line.error(f"unknown method: global.{'.'.join(receiver_path)}.{callee.value}")
         if len(args) != len(method.params):
             raise line.error(f"{method.name} expects {len(method.params)} arguments")
         if destination is not None and method.result == "Unit":
             raise line.error("a void method does not return a value")
         current = bindings["global"]
-        parameters = [f"{current}.{shared.name}",
+        parameters = [receiver_expression(current, receiver_path),
                       *(render(arg, line, bindings, process_props) for arg in args)]
         argument = f"({', '.join(parameters)})" if args else parameters[0]
         version += 1
         receiver = f"receiver{version}"
         updated = f"_global{version}"
-        body.append(f"    ({receiver}, {destination or '_'}) <- SharedObject.{method.name} {argument}")
-        body.append(f"    let {updated} = {current} {{{shared.name} = {receiver}}}")
+        module = "SharedObject" if receiver_model.name == shared.type_name else receiver_model.name
+        body.append(f"    ({receiver}, {destination or '_'}) <- {module}.{method.name} {argument}")
+        body.append(f"    let {updated} = {update_expression(current, receiver_path, receiver)}")
         bindings["global"] = updated
-        calls_shared = True
+        called_types.add(receiver_model.name)
 
     lines = iter(section.flat_body())
     for line in lines:
@@ -371,7 +400,7 @@ def main_body(section, processes, slots, shared, shared_model):
         else:
             raise line.error("unsupported statement in main()")
     body.append(f"    pure [{', '.join(assertions)}]")
-    return "\n".join(body), calls_shared
+    return "\n".join(body), called_types
 
 
 def verification_sections(path):
@@ -452,8 +481,14 @@ def main_source(path, globals_, main_section, models, template):
         for method in (spec.methods if spec.entry is None else [spec.entry])
         for line in method.body)
     shared_field = shared[0]
-    body, calls_shared = main_body(main_section, processes, slots, shared_field, models[shared_field.type_name])
-    shared_import = f"import qualified {shared_field.type_name} as SharedObject\n" if calls_shared else ""
+    body, called_types = main_body(main_section, processes, slots, shared_field,
+                                   models[shared_field.type_name], models)
+    imports = []
+    if shared_field.type_name in called_types:
+        imports.append(f"import qualified {shared_field.type_name} as SharedObject")
+    imports.extend(f"import qualified {type_name} as {type_name}"
+                   for type_name in sorted(called_types - {shared_field.type_name}))
+    shared_import = "\n".join(imports) + ("\n" if imports else "")
     main = template.substitute(shared_type=shared_field.type_name, shared_field=shared_field.name,
                                shared_method_import=shared_import,
                                process_type=process_type, global_record=record("Global", members),
