@@ -1,7 +1,7 @@
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 
 module Verification.Paths
-    ( Paths, Choice, branch, assertAt, guardAssertion, chooseStep, forPaths, forSelectedPath, onPath, checkTraces, stopAtLimit, stopWaiting
+    ( Paths, Choice, branch, assertAt, guardAssertion, chooseStep, forPaths, forSelectedPath, onPath, checkTraces, traceTasks, stopAtLimit, stopWaiting
     ) where
 
 import Control.Monad.Trans.Cont (ContT(..))
@@ -98,3 +98,9 @@ checkTraces selected paths = do
         tagged = [(trace, result) | (Just trace, result) <- results]
         groups = groupBy (\left right -> fst left == fst right) tagged
     pure (setup, [(trace, result : map snd rest) | (trace, result) : rest <- groups])
+
+traceTasks :: Paths result -> IO [String]
+traceTasks paths = do
+    results <- checkLabeledProof $ runPaths Nothing paths $ \trace _ ->
+        withProofLabel (unwords trace) (ensure (Predicate (SBV.literal True) (SBV.literal True)))
+    pure [trace | (Just trace, _) <- results]

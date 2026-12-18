@@ -8,5 +8,6 @@
 /build/cabal-build-summary.log
 /build/generated/
 /build/translator-test/
+/build/map-reduce/
 /build/replays/
 /translator/__pycache__/

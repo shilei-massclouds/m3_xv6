@@ -22,7 +22,7 @@ import System.IO.Error (tryIOError)
 import Text.Read (readMaybe)
 import Text.Printf (printf)
 import GHC.Clock (getMonotonicTimeNSec)
-import Verification.Paths (Paths, checkTraces, chooseStep, ${guard_import}onPath, stopAtLimit, stopWaiting)
+import Verification.Paths (Paths, checkTraces, chooseStep, ${guard_import}onPath, stopAtLimit, stopWaiting, traceTasks)
 import qualified Verification.Control as Control
 import qualified Verification.Steps as VM
 
@@ -174,13 +174,28 @@ verify maxSteps replay = do
     unless (null setupFailures) (putStrLn ("Setup or IF guard checks failed: " ++ show setupFailures))
     pure (not (null paths) && null setupFailures && passed Prelude.== length paths)
 
+listTasks :: Int -> IO ()
+listTasks maxSteps = do
+    tasks <- traceTasks (verificationWithLimit maxSteps)
+    mapM_ putStrLn tasks
+
 main :: IO ()
 main = do
     arguments <- getArgs
-    (maxSteps, replay) <- options VM.defaultMaxSteps Nothing arguments
-    proved <- verify maxSteps replay
-    unless proved exitFailure
+    case arguments of
+        "--list-tasks" : rest -> do
+            maxSteps <- listOptions VM.defaultMaxSteps rest
+            listTasks maxSteps
+        _ -> do
+            (maxSteps, replay) <- options VM.defaultMaxSteps Nothing arguments
+            proved <- verify maxSteps replay
+            unless proved exitFailure
   where
+    listOptions limit [] = pure limit
+    listOptions _ ("--max-steps" : boundText : rest) = case readMaybe boundText of
+        Just bound | bound Prelude.> 0 -> listOptions bound rest
+        _ -> die "--max-steps must be a positive integer"
+    listOptions _ _ = die "usage: m3-xv6-proof --list-tasks [--max-steps N]"
     options limit replay [] = pure (limit, replay)
     options _ replay ("--max-steps" : boundText : rest) = case readMaybe boundText of
         Just limit | limit Prelude.> 0 -> options limit replay rest

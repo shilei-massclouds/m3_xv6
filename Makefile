@@ -3,6 +3,7 @@ export CABAL_BUILDDIR ?= build/dist-newstyle
 export CABAL_ARGS ?= --build-summary="$(abspath build/cabal-build-summary.log)" --build-log="$(abspath build/cabal-build.log)"
 export REPLAY REPLAY_FILE MAX_STEPS
 PYTHON ?= python3
+JOBS ?= 1
 OBJ ?= fs/file
 OBJ_KEY := $(patsubst $(CURDIR)/%,%,$(abspath $(OBJ)))
 OBJ_OUTPUT := $(if $(filter /%,$(OBJ_KEY)),external$(OBJ_KEY),$(OBJ_KEY))
@@ -19,8 +20,15 @@ all: build
 build: translate
 	$(CABAL) $(CABAL_ARGS) build $(OBJ_CABAL_ARGS) exe:m3-xv6-proof
 
+ifneq ($(strip $(REPLAY)$(REPLAY_FILE)),)
 run: translate
 	$(CABAL) $(CABAL_ARGS) run $(OBJ_CABAL_ARGS) exe:m3-xv6-proof $(if $(strip $(REPLAY_ARGS)),-- $(REPLAY_ARGS))
+else
+run: build
+	@executable="$$($(CABAL) $(CABAL_ARGS) list-bin $(OBJ_CABAL_ARGS) exe:m3-xv6-proof)"; \
+	$(PYTHON) translator/map_reduce.py --executable "$$executable" --jobs "$(JOBS)" \
+		--work-dir "build/map-reduce/$(OBJ_OUTPUT)" $(if $(strip $(MAX_STEPS)),--max-steps "$(MAX_STEPS)")
+endif
 
 translate:
 	$(PYTHON) translator/translate.py "$(OBJ)" "$(GENERATED_DIR)" --executable-package
@@ -35,4 +43,4 @@ list-tests:
 
 clean:
 	$(CABAL) clean --builddir="$(CABAL_BUILDDIR)"
-	$(RM) -r -- build/generated build/translator-test build/cabal-build.log build/cabal-build-summary.log
+	$(RM) -r -- build/generated build/translator-test build/map-reduce build/cabal-build.log build/cabal-build-summary.log
