@@ -454,7 +454,7 @@ def atomic_registry(lines, models):
     return registered
 
 
-def main_source(path, globals_, main_section, models, template):
+def main_source(path, globals_, main_section, models, template, replay_object):
     for field in globals_:
         if field.type_name not in models:
             raise field.line.error(f"unknown model: {field.type_name}")
@@ -498,7 +498,7 @@ def main_source(path, globals_, main_section, models, template):
                                guard_import="guardAssertion, " if "guardAssertion " in body else "",
                                all_slots="[" + ", ".join(slots.values()) + "]",
                                trace_statements=trace_statements, body=body,
-                               replay_object=json.dumps(shlex.quote(str(path.parent)), ensure_ascii=False))
+                               replay_object=json.dumps(shlex.quote(str(replay_object)), ensure_ascii=False))
     return main, shared_field, models[process_type]
 
 
@@ -547,16 +547,19 @@ def discover_specs(initial_paths):
     return discovered
 
 
-def translate(source_dir, output_dir, template_dir, build_executable=False):
+def translate(source_dir, output_dir, template_dir, build_executable=False, verify_path=None):
+    source_dir = source_dir.resolve()
+    entry = (verify_path or source_dir / "__verify__.spec").resolve()
     models = {}
-    entry = source_dir / "__verify__.spec"
     if not entry.is_file():
         raise SpecError(f"{entry}: missing entry spec")
     atomic_lines, globals_, main_section = verification_sections(entry)
     library_specs = Path(__file__).resolve().parents[1] / "sync"
-    paths = discover_specs([*sorted(source_dir.glob("*.spec")),
+    paths = discover_specs([entry, *sorted(source_dir.glob("*.spec")),
                             *sorted(library_specs.glob("*.spec"))])
     for path in paths:
+        if path == entry:
+            continue
         name = module_name(path)
         if name == "Main":
             continue
@@ -592,7 +595,7 @@ def translate(source_dir, output_dir, template_dir, build_executable=False):
                 todo.append(prop.type_name)
     models = {name: spec for name, spec in models.items() if name in needed}
     template = Template((template_dir / "Main.hs.in").read_text(encoding="utf-8"))
-    main, shared, process = main_source(entry, globals_, main_section, models, template)
+    main, shared, process = main_source(entry, globals_, main_section, models, template, source_dir)
     points = {line: number for number, line in enumerate(
         (line for spec in models.values() for method in [*spec.methods, *([spec.entry] if spec.entry else [])] for line in method.body
          if re.fullmatch(r"IF\s+(.+):", line.text) or re.search(r"\.swap_until\s*\(", line.text)), 1)}
@@ -617,11 +620,13 @@ def main():
     parser = argparse.ArgumentParser(description="Translate a project of .spec files to Haskell")
     parser.add_argument("source_dir", type=Path)
     parser.add_argument("output_dir", type=Path)
+    parser.add_argument("--verify", type=Path,
+                        help="verification entry spec; defaults to source_dir/__verify__.spec")
     parser.add_argument("--templates", type=Path, default=Path(__file__).resolve().parents[1] / "library" / "templates")
     parser.add_argument("--executable-package", action="store_true", help="emit Cabal files for the generated verifier")
     args = parser.parse_args()
     try:
-        translate(args.source_dir, args.output_dir, args.templates, args.executable_package)
+        translate(args.source_dir, args.output_dir, args.templates, args.executable_package, args.verify)
     except (SpecError, OSError) as error:
         print(error, file=sys.stderr)
         return 1

@@ -20,15 +20,6 @@ test-suite schedule-tests
     default-language: Haskell2010
     ghc-options: -Wall -main-is ScheduleSpec
 
-test-suite file-tests
-    type: exitcode-stdio-1.0
-    hs-source-dirs: translator/test, build/translator-test/file
-    main-is: FileSpec.hs
-    other-modules: File, Inode, Main, Proc, SpinLock
-    build-depends: base >= 4.16 && < 5, directory >= 1.3 && < 1.4, m3-xv6-proof
-    default-language: Haskell2010
-    ghc-options: -Wall -main-is FileSpec
-
 test-suite spinlock-tests
     type: exitcode-stdio-1.0
     hs-source-dirs: translator/test, build/translator-test/spinlock

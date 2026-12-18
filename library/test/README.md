@@ -6,7 +6,7 @@ dependencies; Z3 is a separate executable.
 From the repository root:
 
 ```sh
-make run                                   # Translate, build, and run fs/__verify__.spec
+make run                                   # Translate, build, and run fs/file/__verify__.spec
 make test                                  # Run all library and translator tests
 make -C library test                        # Run all library tests
 make -C library test CASE=ID                # Run every test for ID
@@ -16,7 +16,7 @@ make -C library test CASE=AtomicBool        # Check atomic Boolean transitions a
 make -C library test CASE=Steps             # Check pcs, calls, deferred NEXTHOP and step limits
 make -C translator test                     # Run all generated-code tests
 make -C translator test CASE=Schedule       # Check process scheduling
-make -C translator test CASE=File           # Check protected File writes and replay
+make spec-test OBJ=fs/file                  # Check File .spec counterexamples
 make -C translator test CASE=SpinLock       # Check a protected counter and bounded spinning
 make list-tests                            # List library objects and translator cases
 make -C library list-tests                  # List library test objects
@@ -34,7 +34,7 @@ Both module Makefiles invoke Cabal from the repository root and put artifacts
 in `build/dist-newstyle/` by default. `CABAL_BUILDDIR` is resolved relative to
 that root; `CABAL` and `CABAL_BUILDDIR` can be set at either entry point.
 `make clean` removes the configured Cabal build directory and the generated
-Haskell under `build/generated/` and `build/translator-test/`.
+Haskell under `build/generated/`, `build/translator-test/` and `build/spec-tests/`.
 
 `Primitives/IntTokenSpec.hs` contains focused regression tests.
 `Primitives/IntTokenScenarios.hs` contains complete proof scenarios, including

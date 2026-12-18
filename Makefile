@@ -14,7 +14,7 @@ REPLAY_ARGS = $(if $(strip $(REPLAY)),--replay "$$REPLAY") \
               $(if $(strip $(REPLAY_FILE)),--replay-file "$$REPLAY_FILE") \
               $(if $(strip $(MAX_STEPS)),--max-steps "$$MAX_STEPS")
 
-.PHONY: all build run translate test list-tests clean
+.PHONY: all build run translate test spec-test list-tests clean
 
 all: build
 
@@ -38,10 +38,13 @@ test:
 	$(MAKE) -C library test
 	$(MAKE) -C translator test
 
+spec-test:
+	$(MAKE) -C translator spec-test OBJ="$(OBJ)" MAX_STEPS="$(MAX_STEPS)"
+
 list-tests:
 	$(MAKE) -C library list-tests
 	$(MAKE) -C translator list-tests
 
 clean:
 	$(CABAL) clean --builddir="$(CABAL_BUILDDIR)"
-	$(RM) -r -- build/generated build/translator-test build/map-reduce build/cabal-build.log build/cabal-build-summary.log
+	$(RM) -r -- build/generated build/translator-test build/spec-tests build/map-reduce build/cabal-build.log build/cabal-build-summary.log

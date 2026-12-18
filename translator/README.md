@@ -2,9 +2,11 @@
 
 Run `make` or `make build` from the repository root to translate and compile the
 selected spec. `make run` also executes the verifier; `make translate` only
-generates its sources and Cabal files. All four targets accept `OBJ=<directory>`
-and default to `OBJ=fs/file`. Use `make run OBJ=fs/inode` to verify the Inode
-model. `make test` uses its own fixtures independently of `OBJ`.
+generates its sources and Cabal files. The verification targets accept
+`OBJ=<directory>` and default to `OBJ=fs/file`. Use `make run OBJ=fs/inode` to
+verify the Inode model. `make test` uses its own infrastructure fixtures
+independently of `OBJ`; `make spec-test OBJ=fs/file` runs the object's negative
+`.spec` tests.
 
 The translator reads `<OBJ>/__verify__.spec`, the other specs in that directory,
 recursively follows top-level imports such as `import "../inode/inode.spec"`,
@@ -205,25 +207,20 @@ not a module per path.
 
 ## Tests and current subset
 
-`make test` runs library tests and then translator tests through their module
-Makefiles. Run `make -C translator test` for all generated-code suites, or
-select `CASE=Schedule`, `CASE=File`, `CASE=SpinLock` or `CASE=AtomicCalls` there, for example
-`make -C translator test CASE=File`. Use `make -C translator list-tests` to
-list those cases. Each case translates its source before Cabal runs the
-selected suites in one invocation. Library objects are selected separately,
-for example `make -C library test CASE=AtomicBool` or `CASE=Steps`.
+`make test` runs Primitive and translator-infrastructure tests. Run
+`make -C translator test` for the generated-code fixtures, or select
+`CASE=Schedule`, `CASE=SpinLock` or `CASE=AtomicCalls`. File-level verification
+does not use a handwritten Haskell test suite. Run its `.spec` counterexamples
+explicitly with `make spec-test OBJ=fs/file`; this translates and executes every
+top-level `fs/file/tests/*.spec` and requires each one to produce a complete
+`refuted` result. Library objects are selected separately, for example
+`make -C library test CASE=AtomicBool` or `CASE=Steps`.
 
-The suites check atomic state/identity, explicit nested pcs,
+The remaining Haskell suites check atomic state/identity, explicit nested pcs,
 deferred one-shot jumps, stack reuse, local-only loops, exact step bounds,
-process selection, boundary writes, serial and contended File writes, failed
-acquire attempts inside a critical section, replay, and a counter whose reads
-are inside the lock. The File fixture intentionally uses unconstrained
-`newInt()` offsets, so it accepts observable counterexamples while checking
-that generation and scheduling complete. Counter schedules prove under the
-default bound. Tests also cover global notifications, unrelated waiters,
-ordinary stores without notification, waiting stalls, symbolic wait conditions,
-and preserved pcs/locals across suspension. Smaller bounds still stop execution;
-local-only NEXTHOP loops remain protected.
+process selection, replay, counters and lock behavior. Object behavior belongs
+to the object's `.spec` files: `fs/file/__verify__.spec` contains its positive
+contract, while `fs/file/tests/*.spec` contains intentionally invalid scenarios.
 
 Globals support one shared root object and one process type, with any number
 of instances. START must immediately precede JOIN with the same targets.
