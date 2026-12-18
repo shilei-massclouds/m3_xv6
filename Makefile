@@ -1,9 +1,10 @@
 export CABAL ?= cabal
 export CABAL_BUILDDIR ?= build/dist-newstyle
 export CABAL_ARGS ?= --build-summary="$(abspath build/cabal-build-summary.log)" --build-log="$(abspath build/cabal-build.log)"
-export REPLAY REPLAY_FILE MAX_STEPS
 PYTHON ?= python3
-JOBS ?= 1
+JOBS ?= 4
+MAX_STEPS ?= 64
+export REPLAY REPLAY_FILE MAX_STEPS
 OBJ ?= fs/file
 OBJ_KEY := $(patsubst $(CURDIR)/%,%,$(abspath $(OBJ)))
 OBJ_OUTPUT := $(if $(filter /%,$(OBJ_KEY)),external$(OBJ_KEY),$(OBJ_KEY))
