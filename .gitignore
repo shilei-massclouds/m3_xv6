@@ -4,6 +4,7 @@
 /main
 /dist-newstyle/
 /build/dist-newstyle/
+/build/cabal.config
 /build/cabal-build.log
 /build/cabal-build-summary.log
 /build/generated/

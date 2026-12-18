@@ -7,7 +7,8 @@ From the repository root:
 
 ```sh
 make run                                   # Translate, build, and run fs/file/__verify__.spec
-make test                                  # Run all library and translator tests
+make test                                  # Run library and translator infrastructure tests
+make test-all                              # Run all tests, including object verification
 make -C library test                        # Run all library tests
 make -C library test CASE=ID                # Run every test for ID
 make -C library test CASE=IntToken          # Run every test for IntToken

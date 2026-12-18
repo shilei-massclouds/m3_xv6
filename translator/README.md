@@ -213,7 +213,9 @@ not a module per path.
 does not use a handwritten Haskell test suite. Run its `.spec` counterexamples
 explicitly with `make spec-test OBJ=fs/file`; this translates and executes every
 top-level `fs/file/tests/*.spec` and requires each one to produce a complete
-`refuted` result. Library objects are selected separately, for example
+`refuted` result. `make test-all` runs `make test`, verifies every discovered
+object `__verify__.spec`, and then runs all object-level `.spec` test directories.
+Library objects are selected separately, for example
 `make -C library test CASE=AtomicBool` or `CASE=Steps`.
 
 The remaining Haskell suites check atomic state/identity, explicit nested pcs,
