@@ -1,6 +1,6 @@
 
-props:
+locals:
     msg: String = newString()
 
 entry():
-    global.file.write(self.msg)
+    global.file.write(local.msg)

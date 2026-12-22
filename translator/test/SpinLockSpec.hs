@@ -39,7 +39,7 @@ main = do
         then pure () else fail (show looping)
     runProof broadcastChecks
     stalledChecks
-    putStrLn "Spinlock, global notification, waiting stalls and NEXTHOP checks passed."
+    putStrLn "Spinlock, global notification and waiting stall checks passed."
 
 accessAt :: String -> String -> Int
 accessAt file operation = case

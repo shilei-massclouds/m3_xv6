@@ -64,6 +64,13 @@ worker reconstructs the common symbolic initial state independently. The
 legacy `globals:` and `main():` form with global process fields remains
 supported for existing infrastructure fixtures.
 
+Models with `entry()` are processes and declare their private fields under
+`locals:`; their entry code accesses them as `local.field`. Models without
+`entry()` are shared objects and declare their fields under `props:`; their
+methods access them as `self.field`. In process entries and `main()`,
+`global.` names the shared root object. `main()` reads a process's private
+fields through the process handle, for example `proc.ret`.
+
 ## Instructions and execution position
 
 Each process retains `steps`, an immutable instruction program covering its
@@ -78,7 +85,10 @@ Methods support `let`, shared-field assignments, nested method calls, `IF` with
 optional `ELSE`, and early `RETURN`. Methods with a return type must return on
 every path; methods without one return `()` implicitly. `Bool` arguments,
 results and the literals `True`/`False` are supported. Calls must occupy their
-own statement or the whole right side of `let`. Composite properties use their
+own statement or the whole right side of `let`. A method call must name its
+receiver explicitly, for example `self.method(...)` in a shared object method
+or `global.object.method(...)` in a process entry or `main()`; implicit self
+calls such as `method(...)` are rejected. Composite properties use their
 model's constructor, for example `lock: SpinLock = newSpinLock()`.
 
 Each shared primitive read/write is a scheduling point. A statement cannot
@@ -119,8 +129,6 @@ site: the verifier still explores its symbolic branches and checks assertions,
 but does not schedule another thread until it returns. Its internal instructions still count
 toward the step limit. A notification is delivered on completion; an atomic
 body that would block cannot complete as one step and is reported as stalled.
-For a `NEXTHOP` to a registered method, the scheduling point occurs when it
-actually transfers control on return.
 
 Leave a method unregistered when verifying it against interleavings. Inode's
 `write` and `read` may be registered by a higher-level verification after they
@@ -129,7 +137,7 @@ have been proved, while `size` remains expanded until it is explicitly proved.
 continues exploring `File.write` and can schedule other threads while a lock
 acquisition waits.
 
-## AtomicBool, spinlocks and NEXTHOP
+## AtomicBool and spinlocks
 
 `Primitives.AtomicBool` implements `newAtomicBool()` (initially `False`),
 `swap(value)` (returns the previous Boolean), and `store(value)` (void).
@@ -172,14 +180,6 @@ spec value. Atomic primitives return state and control effects to the
 interpreter, which commits them to the executing process. A symbolic comparison
 of the old value and expected value explores both feasible outcomes.
 
-`NEXTHOP` remains available for general control flow. It sets a one-shot
-successor for the current invocation. The rest of that invocation still runs.
-On normal return, the successor replaces the invocation in the same call level,
-with fresh target arguments/locals and the original return address. The
-override is consumed then. If several execute before return, the last wins.
-The target must have the current invocation's return type. SpinLock no longer
-needs NEXTHOP: swap_until itself pauses the instruction until a retry succeeds.
-
 A lock does not combine its critical section into one instruction. The
 scheduler still explores individual accesses inside it, including another
 process's failed acquire attempt between the holder's writes. The current
@@ -192,7 +192,7 @@ successful writer therefore reads the previous writer's updated state.
 `make run` defaults to **48 instructions per path, summed across processes**.
 Use `make run MAX_STEPS=80` to change it, or `--max-steps 80` when invoking the
 executable. This counts shared accesses, pure calculations, branches, assertions,
-calls, NEXTHOP, returns and generated control jumps. It is not a count of spec lines
+calls, returns and generated control jumps. It is not a count of spec lines
 or thread switches. It also bounds loops with no shared access. Finishing on
 the final allowed instruction succeeds; needing another instruction stops the
 path. A later START/JOIN uses the accumulated counts already in the processes.
@@ -273,12 +273,12 @@ Globals support one shared root object and one process type, with any number
 of instances. START must immediately precede JOIN with the same targets.
 Properties can contain nonrecursive composite objects at fixed receiver paths;
 object-valued parameters/returns, arbitrary object aliases, and locally
-constructed composite objects are not supported. Process properties remain
+constructed composite objects are not supported. Process locals remain
 private and available to the main verifier outside the scheduled region. An
-entry can assign to its own properties, for example
-`self.ret = global.inode.write(self.msg, self.offset)`. The assignment does not
-add a scheduling point; any shared accesses by the call still do. After JOIN,
-the main verifier sees the completed process's updated properties.
+entry can assign to its own locals, for example
+`local.ret = global.inode.write(local.msg, local.offset)`. The assignment does
+not add a scheduling point; any shared accesses by the call still do. After
+JOIN, the main verifier sees the completed process's updated locals.
 
 In `main()`, `let result = global.object.method(...)` binds a method's return
 value. A standalone `global.object.method(...)` discards the return value.

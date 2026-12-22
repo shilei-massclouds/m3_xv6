@@ -27,7 +27,7 @@ atomic method.
 1. Keep a local VM instruction counter for executing a method body.
 2. Add a scheduler-visible counter for steps that may affect interleaving.
 3. Make the scheduler's `MAX_STEPS` check use the scheduler-visible counter.
-4. Count an `AtomicCall` or `AtomicNextHop` as one scheduler-visible step.
+4. Count an `AtomicCall` as one scheduler-visible step.
 5. Continue executing the atomic method body and checking its assertions, but
    do not add its internal instruction count to the caller's scheduler count.
 6. Preserve the existing process state, lock behavior, replay behavior, and

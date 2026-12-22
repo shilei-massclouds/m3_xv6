@@ -14,7 +14,7 @@ make -C library test CASE=ID                # Run every test for ID
 make -C library test CASE=IntToken          # Run every test for IntToken
 make -C library test CASE=StringToken       # Run every test for StringToken
 make -C library test CASE=AtomicBool        # Check atomic Boolean transitions and identity
-make -C library test CASE=Steps             # Check pcs, calls, deferred NEXTHOP and step limits
+make -C library test CASE=Steps             # Check pcs, calls and step limits
 make -C translator test                     # Run all generated-code tests
 make -C translator test CASE=Schedule       # Check process scheduling
 make spec-test OBJ=fs/file                  # Check File .spec counterexamples

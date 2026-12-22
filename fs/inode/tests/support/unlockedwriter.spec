@@ -1,8 +1,8 @@
 import "../../inode.spec"
 
-props:
+locals:
     msg: String = newString()
     offset: Int = newInt()
 
 entry():
-    global.inode.write(self.msg, self.offset)
+    global.inode.write(local.msg, local.offset)

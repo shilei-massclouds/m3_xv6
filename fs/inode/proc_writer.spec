@@ -1,10 +1,10 @@
 
-props:
+locals:
     msg: String = newString()
     offset: Int = newInt()
     ret: Int = newInt()
 
 entry():
     global.inode.lock.acquire()
-    self.ret = global.inode.write(self.msg, self.offset)
+    local.ret = global.inode.write(local.msg, local.offset)
     global.inode.lock.release()

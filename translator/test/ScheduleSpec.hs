@@ -28,8 +28,8 @@ main = do
         forPaths (Generated.schedule [Generated.Worker0] initial) $ \onlyFirst ->
             case (onlyFirst.worker0.cursor, onlyFirst.worker1.cursor) of
                 (Worker.Done, Worker.At 0) -> do
-                    ensure (onlyFirst.worker0.props.ret == initial.worker0.props.payload.len + 1)
-                    ensure (onlyFirst.worker1.props.ret == initial.worker1.props.ret)
+                    ensure (onlyFirst.worker0.locals.ret == initial.worker0.locals.payload.len + 1)
+                    ensure (onlyFirst.worker1.locals.ret == initial.worker1.locals.ret)
                 _ -> error "Scheduling Worker0 should finish it without advancing Worker1."
         forPaths (Generated.schedule [Generated.Worker0, Generated.Worker1] initial) $ \both -> do
             case (both.worker0.cursor, both.worker1.cursor) of
@@ -39,10 +39,10 @@ main = do
             ensure (both.mailbox.id == initial.mailbox.id)
             ensure (both.worker0.id == initial.worker0.id)
             ensure (both.worker1.id == initial.worker1.id)
-            ensure (both.worker0.props.payload == initial.worker0.props.payload)
-            ensure (both.worker1.props.payload == initial.worker1.props.payload)
-            ensure (both.worker0.props.ret == initial.worker0.props.payload.len + 1)
-            ensure (both.worker1.props.ret == initial.worker1.props.payload.len + 1)
+            ensure (both.worker0.locals.payload == initial.worker0.locals.payload)
+            ensure (both.worker1.locals.payload == initial.worker1.locals.payload)
+            ensure (both.worker0.locals.ret == initial.worker0.locals.payload.len + 1)
+            ensure (both.worker1.locals.ret == initial.worker1.locals.payload.len + 1)
     branchChecks
     conditionalChecks
     putStrLn "Schedule checks passed."

@@ -1,4 +1,4 @@
-props:
+locals:
 
 entry():
     global.counter.increment()

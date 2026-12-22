@@ -36,7 +36,7 @@ def signature(section):
         raise section.header.error("invalid method signature")
     name, parameters, result = match.groups()
     params = []
-    names = {"self", "current"}
+    names = {"self", "local", "current"}
     for parameter in parameters.split(",") if parameters.strip() else []:
         match = re.fullmatch(rf"\s*([a-z][A-Za-z0-9_]*)\s*:\s*({IDENTIFIER})\s*", parameter)
         if not match or match[1] in names or match[2] not in VALUES:
@@ -91,7 +91,7 @@ class Compiler:
     def build(self):
         for process in self.processes:
             self.entry_points[process.name] = len(self.code)
-            env = {f"self.{prop.name}": (prop.type_name, f"prop_{prop.name}") for prop in process.props}
+            env = {f"local.{prop.name}": (prop.type_name, f"prop_{prop.name}") for prop in process.props}
             if self.block(self.parse_body(process.entry), env, None, "Unit"):
                 self.emit("Return (\\_ -> VUnit)")
         for (path, _), (method, label) in self.methods.items():
@@ -160,10 +160,16 @@ class Compiler:
                 return token, f"({VALUES[token][1]} (get {quoted(key)} frame))"
             raise line.error(f"unknown local: {value}")
         if kind == "field":
-            key = f"self.{value}"
-            if terms == (Expr("name", "self"),) and key in env:
-                token, name = env[key]
-                return token, f"({VALUES[token][1]} (get {quoted(name)} frame))"
+            if terms == (Expr("name", "local"),):
+                if receiver is not None:
+                    raise line.error("local is only available in process entry")
+                key = f"local.{value}"
+                if key in env:
+                    token, name = env[key]
+                    return token, f"({VALUES[token][1]} (get {quoted(name)} frame))"
+                raise line.error(f"unknown process local: {key}")
+            if terms == (Expr("name", "self"),) and receiver is None:
+                raise line.error("self is only available in shared object methods; use local.<field> in process entry")
             if value == "len":
                 token, code = sub(terms[0])
                 expect(token, "String")
@@ -239,21 +245,20 @@ class Compiler:
         context = "current" if re.search(r"\bcurrent\b", body) else "_"
         self.emit(f"{instruction} {quoted(f'{line.path.name}:{line.number}:{operation}')}{point} (\\{context} shared frame -> {body})")
 
-    def call(self, expr, env, receiver, line, destination=None, hop=False, result_type=None):
+    def call(self, expr, env, receiver, line, destination=None):
         if expr.kind != "call":
             raise line.error("expected a method call")
         callee, *args = expr.children
-        if callee.kind == "name" and receiver is not None:
-            target, name = receiver, callee.value
-        elif callee.kind == "field":
+        if callee.kind == "field":
             target = self.object_path(callee.children[0], receiver, line)
             name = callee.value
         else:
-            raise line.error("expected a method on the receiver")
+            raise line.error("expected a method call with an explicit receiver, "
+                             "such as self.method(...) or global.object.method(...)")
         if target and target not in self.receivers and self.field_type(target, line) == "AtomicBool":
             expected_count = {"swap": 1, "store": 1, "swap_until": 3,
                               "store_notify": 2, "is_held": 1}.get(name)
-            if hop or expected_count is None or len(args) != expected_count:
+            if expected_count is None or len(args) != expected_count:
                 raise line.error("expected swap(Bool), store(Bool), swap_until(Bool, Bool, current), "
                                  "store_notify(Bool, current), or is_held(current)")
             if name in {"swap_until", "store_notify", "is_held"}:
@@ -293,18 +298,15 @@ class Compiler:
             raise line.error(f"arguments do not match {name}({', '.join(token for _, token in method.params)})")
         if destination and method.result == "Unit":
             raise line.error("a void method does not return a value")
-        if hop and method.result != result_type:
-            raise line.error("NEXTHOP target must have the current method's return type")
         arguments = ", ".join(f"({quoted('arg_' + name)}, {local_function(self.pack(token, code))})"
                               for (name, _), (token, code) in zip(method.params, values))
-        operation = "NextHop" if hop else "Call"
+        operation = "Call"
         registered = self.atomic_types.get(self.receivers[target].name, ())
         if registered is None or name in registered:
             trace = quoted(f"{line.path.name}:{line.number}:atomic-{name}")
             operation = f"Atomic{operation} {trace}"
         instruction = f"{operation} {label} [{arguments}]"
-        if not hop:
-            instruction += f" (Just {quoted(destination)})" if destination else " Nothing"
+        instruction += f" (Just {quoted(destination)})" if destination else " Nothing"
         self.emit(instruction)
         return method.result
 
@@ -345,34 +347,36 @@ class Compiler:
                     raise line.error("ensures requires a Bool condition")
                 source = quoted(f"{line.path.name}:{line.number}")
                 self.emit(f"Assert {source} ({local_function('Atomic.asPredicate ' + code)})")
-            elif line.text.startswith("NEXTHOP "):
-                self.call(expression(line, line.text[8:]), env, receiver, line, hop=True, result_type=result_type)
             else:
                 match = re.fullmatch(r"let\s+([a-z][A-Za-z0-9_]*)\s*=\s*(.+)", line.text)
-                assignment = re.fullmatch(r"(self(?:\.[a-z][A-Za-z0-9_]*)+)\s*=\s*(.+)", line.text)
+                assignment = re.fullmatch(r"((?:self|local)(?:\.[a-z][A-Za-z0-9_]*)+)\s*=\s*(.+)", line.text)
                 if match:
                     name, rhs = match.groups()
-                    if name in {"self", "current"}:
+                    if name in {"self", "local", "current"}:
                         raise line.error(f"{name} is reserved")
                     key = f"local_{line.path.stem}_{line.number}_{name}"
                     token = self.bind_expression(expression(line, rhs), env, receiver, line, key)
                     env[name] = (token, key)
-                elif assignment and receiver is None:
-                    lhs, rhs = assignment.groups()
-                    if lhs not in env:
-                        raise line.error(f"unknown private process property: {lhs}")
-                    expected, key = env[lhs]
-                    token = self.bind_expression(expression(line, rhs), env, receiver, line, key)
-                    if expected != token:
-                        raise line.error(f"expected {expected} for {lhs}, got {token}")
                 elif assignment:
                     lhs, rhs = assignment.groups()
-                    path = self.object_path(expression(line, lhs), receiver, line)
-                    expected = self.field_type(path, line)
-                    token, code, _ = self.expression(expression(line, rhs), env, receiver, line)
-                    if expected != token or token == "ID":
-                        raise line.error(f"expected writable {expected} field")
-                    self.shared(line, "write-" + ".".join(path), f"({self.update(path, code)}, frame)")
+                    if lhs.startswith("local."):
+                        if receiver is not None:
+                            raise line.error("local is only available in process entry")
+                        if lhs not in env:
+                            raise line.error(f"unknown process local: {lhs}")
+                        expected, key = env[lhs]
+                        token = self.bind_expression(expression(line, rhs), env, receiver, line, key)
+                        if expected != token:
+                            raise line.error(f"expected {expected} for {lhs}, got {token}")
+                    else:
+                        if receiver is None:
+                            raise line.error("self is only available in shared object methods; use local.<field> in process entry")
+                        path = self.object_path(expression(line, lhs), receiver, line)
+                        expected = self.field_type(path, line)
+                        token, code, _ = self.expression(expression(line, rhs), env, receiver, line)
+                        if expected != token or token == "ID":
+                            raise line.error(f"expected writable {expected} field")
+                        self.shared(line, "write-" + ".".join(path), f"({self.update(path, code)}, frame)")
                 else:
                     self.call(expression(line), env, receiver, line)
         return falls

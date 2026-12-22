@@ -1,10 +1,10 @@
 
-props:
+locals:
     offset: Int = newIntAtLeast(0)
     size: Int = newIntAtLeast(0)
     ret: String = newString()
 
 entry():
     global.inode.lock.acquire()
-    self.ret = global.inode.read(self.offset, self.size)
+    local.ret = global.inode.read(local.offset, local.size)
     global.inode.lock.release()

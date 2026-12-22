@@ -19,12 +19,9 @@ data Notification = Quiet | Broadcast deriving (Eq, Show)
 
 data Value = VInt IntToken | VString StringToken | VBool BoolToken | VID ID | VUnit
 
-data Hop = Hop (Maybe String) Int [(String, Value)]
-
 data Frame = Frame
     { locals :: [(String, Value)]
     , returnTo :: Maybe (Int, Maybe String)
-    , nextHop :: Maybe Hop
     }
 
 data Machine = Machine
@@ -47,8 +44,6 @@ data Step shared
     | Call Int [(String, Frame -> Value)] (Maybe String)
     | AtomicCall String Int [(String, Frame -> Value)] (Maybe String)
     | Return (Frame -> Value)
-    | NextHop Int [(String, Frame -> Value)]
-    | AtomicNextHop String Int [(String, Frame -> Value)]
     | Goto Int
 
 data Progress shared
@@ -60,7 +55,7 @@ defaultMaxSteps :: Int
 defaultMaxSteps = 48
 
 start :: Int -> [(String, Value)] -> Machine
-start address bindings = Machine (At address) Running [Frame bindings Nothing Nothing] 0 0 Nothing Nothing
+start address bindings = Machine (At address) Running [Frame bindings Nothing] 0 0 Nothing Nothing
 
 wake :: Machine -> Machine
 wake machine = case cursor machine of
@@ -157,32 +152,16 @@ advance limit otherSteps program machine = case cursor machine of
             assertAt source (condition frame)
             continue (tick (pc + 1) (frame : callers))
         Call target values destination ->
-            let callee = Frame (arguments frame values) (Just (pc + 1, destination)) Nothing
+            let callee = Frame (arguments frame values) (Just (pc + 1, destination))
             in continue (tick target (callee : frame : callers))
         AtomicCall label target values destination ->
             atomic label target (arguments frame values) (resumeCaller (pc + 1) destination frame callers)
-        NextHop target values ->
-            let updated = frame {nextHop = Just (Hop Nothing target (arguments frame values))}
-            in continue (tick (pc + 1) (updated : callers))
-        AtomicNextHop label target values ->
-            let updated = frame {nextHop = Just (Hop (Just label) target (arguments frame values))}
-            in continue (tick (pc + 1) (updated : callers))
         Goto target -> continue (tick target (frame : callers))
-        Return value -> case nextHop frame of
-            Just (Hop Nothing target values) ->
-                -- Consume the override only on normal return; reuse this call level.
-                let jumped = tick target (Frame values (returnTo frame) Nothing : callers)
-                in continue (if null callers then saveEntry frame jumped else jumped)
-            Just (Hop (Just label) target values) -> case (returnTo frame, callers) of
-                (Just (address, destination), caller : rest) ->
-                    atomic label target values (resumeCaller address destination caller rest)
-                (Nothing, []) -> atomic label target values (finish frame)
-                _ -> error "Invalid return frame"
-            Nothing -> case (returnTo frame, callers) of
-                (Just (target, destination), caller : rest) ->
-                    continue (resumeCaller target destination caller rest (value frame))
-                (Nothing, []) -> pure (Completed (finish frame (value frame)))
-                _ -> error "Invalid return frame"
+        Return value -> case (returnTo frame, callers) of
+            (Just (target, destination), caller : rest) ->
+                continue (resumeCaller target destination caller rest (value frame))
+            (Nothing, []) -> pure (Completed (finish frame (value frame)))
+            _ -> error "Invalid return frame"
 
 returnedValue :: Machine -> Value
 returnedValue final = case result final of

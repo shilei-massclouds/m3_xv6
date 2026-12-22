@@ -9,19 +9,18 @@ increment():
     self.value = previous + 1
     self.lock.release()
 
-repeat(again: Bool):
-    IF again == True:
-        NEXTHOP repeat(False)
+repeat():
     let previous = self.value
     self.value = previous + 1
 
 outer() -> Int:
     let saved = 7
-    self.repeat(True)
+    self.repeat()
+    self.repeat()
     RETURN saved
 
 spin():
-    NEXTHOP spin()
+    self.spin()
 
 wait_other():
     self.other.swap_until(True, False, current)

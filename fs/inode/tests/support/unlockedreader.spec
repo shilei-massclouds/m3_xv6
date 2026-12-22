@@ -1,8 +1,8 @@
 import "../../inode.spec"
 
-props:
+locals:
     offset: Int = newInt()
     size: Int = newInt()
 
 entry():
-    global.inode.read(self.offset, self.size)
+    global.inode.read(local.offset, local.size)

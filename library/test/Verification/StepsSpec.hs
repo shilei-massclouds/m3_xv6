@@ -11,16 +11,13 @@ import Verification.Steps
 
 testCases :: [(String, IO ())]
 testCases =
-    [ ("NEXTHOP is deferred, consumed once and preserves the caller", deferredHop)
-    , ("atomic NEXTHOP suspends only when entered and returns to the caller", atomicHop)
-    , ("all instructions count and exact-bound completion succeeds", instructionLimit)
+    [ ("all instructions count and exact-bound completion succeeds", instructionLimit)
     , ("method assertions stop and replay failures at the statement", methodAssertion)
     , ("a loop without shared accesses is bounded", pureLoop)
     , ("BusyCheck preserves pc and locals without consuming steps", waitingState)
     , ("symbolic swap_until explores completion and waiting", symbolicWait)
     ]
 
--- The first attempt schedules a retry, then still performs another shared access.
 program :: [Step [String]]
 program =
     [ Local (bind "outer" (VInt 7))
@@ -29,77 +26,20 @@ program =
     , Return (\frame -> VInt (asInt (get "outer" frame) + asInt (get "answer" frame)))
     , Shared "attempt" (\_ events frame ->
         (events ++ ["attempt"], bind "again" (VBool (boolean (null events))) frame))
-    , Branch 1 (asPredicate . asBool . get "again") 6 9
-    , NextHop 4 []
-    , Shared "after-hop" (\_ events frame -> (events ++ ["after-hop"], frame))
+    , Branch 1 (asPredicate . asBool . get "again") 6 7
     , Return (const (VInt 2))
     , Return (const (VInt 2))
     ]
 
-deferredHop :: IO ()
-deferredHop = do
-    (setup, paths) <- checkTraces Nothing (walk [] (start 0 []) [])
-    if all (Prelude.== Proved) setup && map snd paths Prelude.== [[Proved]]
-        then pure () else fail (show (setup, paths))
-  where
-    walk events machine positions = do
-        progress <- advance 12 0 program machine
-        case progress of
-            Suspended _ paused access -> do
-                let position = (cursor paused, length (frames paused))
-                (updated, next, _) <- access current events
-                walk updated next (positions ++ [position])
-            Blocked _ -> error "NEXTHOP does not suspend the process"
-            Completed final
-                | events Prelude.== ["attempt", "after-hop", "attempt", "outer"]
-                , positions Prelude.== [(At 4, 2), (At 7, 2), (At 4, 2), (At 2, 1)]
-                , cursor final Prelude.== Done
-                , instructionsRun final Prelude.== 12
-                , Just value <- result final -> pure [asInt value == 9]
-                | otherwise -> error "Unexpected pc, stack, events or instruction count"
-
-atomicHop :: IO ()
-atomicHop = do
-    (_, paths) <- checkTraces Nothing $ do
-        first <- advance 7 0 steps (start 0 [])
-        case first of
-            Suspended "before-hop" _ access -> do
-                (afterFirst, resumed, _) <- access current 0
-                next <- advance 7 0 steps resumed
-                case next of
-                    Suspended "atomic-hop" paused commit | cursor paused Prelude.== At 5 -> do
-                        (updated, afterHop, _) <- commit current afterFirst
-                        done <- advance 7 0 steps afterHop
-                        case done of
-                            Completed final | instructionsRun final Prelude.== 7, Just value <- result final ->
-                                pure [updated == 3 .&&. asInt value == 3]
-                            _ -> error "Atomic successor did not finish and resume its caller"
-                    _ -> error "Atomic NEXTHOP must suspend at RETURN"
-            _ -> error "Atomic NEXTHOP must not suspend before the rest of its method"
-    if map snd paths Prelude.== [[Proved]] then pure () else fail (show paths)
-  where
-    steps =
-        [ Call 3 [] (Just "answer")
-        , Return (get "answer")
-        , Goto 2
-        , AtomicNextHop "atomic-hop" 6 [("amount", const (VInt 2))]
-        , Shared "before-hop" (\_ counter frame -> (counter + 1, frame))
-        , Return (const (VInt 0))
-        , Shared "inside-hop" (\_ counter frame ->
-            let updated = counter + asInt (get "amount" frame)
-            in (updated, bind "updated" (VInt updated) frame))
-        , Return (get "updated")
-        ]
-
 instructionLimit :: IO ()
 instructionLimit = do
     (_, complete) <- checkTraces Nothing $ do
-        (_, value) <- runProgram 12 program [] (start 0 [])
+        (_, value) <- runProgram 7 program [] (start 0 [])
         pure [asInt value == 9]
     (_, limited) <- checkTraces Nothing $ do
-        _ <- runProgram 11 program [] (start 0 [])
+        _ <- runProgram 6 program [] (start 0 [])
         error "Postconditions must not run on an unfinished path"
-    if map snd complete Prelude.== [[Proved]] && map snd limited Prelude.== [[StepLimitReached 11]]
+    if map snd complete Prelude.== [[Proved]] && map snd limited Prelude.== [[StepLimitReached 6]]
         then pure () else fail (show (complete, limited))
 
 methodAssertion :: IO ()

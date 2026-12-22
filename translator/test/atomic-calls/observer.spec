@@ -1,6 +1,6 @@
-props:
+locals:
     ret: Int = newInt()
 
 entry():
     let result = global.counter.observe()
-    self.ret = result
+    local.ret = result

@@ -76,8 +76,9 @@ def fields(section):
 
 def model(path, name):
     blocks = sections(path)
-    if not blocks or blocks[0].header.text != "props:":
-        raise SpecError(f"{path}: expected a props section")
+    if not blocks or blocks[0].header.text not in {"props:", "locals:"}:
+        raise SpecError(f"{path}: expected a props or locals section")
+    declaration = blocks[0].header.text
     props = fields(blocks[0])
     methods = []
     entry = None
@@ -88,14 +89,19 @@ def model(path, name):
             methods.append(section)
         else:
             raise section.header.error("expected a method or entry()")
-    if entry is not None and methods:
-        raise entry.header.error("methods on process models are not supported yet")
+    if entry is not None:
+        if declaration != "locals:":
+            raise entry.header.error("process models must declare locals: instead of props:")
+        if methods:
+            raise entry.header.error("methods on process models are not supported yet")
+    elif declaration != "props:":
+        raise blocks[0].header.error("shared object models must declare props: instead of locals:")
     return Model(name, props, methods, entry)
 
 
-def render(expr, line, bindings, process_props=None):
+def render(expr, line, bindings, process_locals=None):
     def sub(term):
-        return render(term, line, bindings, process_props)
+        return render(term, line, bindings, process_locals)
 
     kind, value, terms = expr.kind, expr.value, expr.children
     if kind == "name":
@@ -108,10 +114,10 @@ def render(expr, line, bindings, process_props=None):
         return value
     if kind == "field":
         base = terms[0]
-        if (process_props and (base.kind == "name" or
+        if (process_locals and (base.kind == "name" or
                 base.kind == "field" and base.children == (Expr("name", "global"),))
-                and value in process_props.get(base.value, ())):
-            return f"{sub(base)}.props.{value}"
+                and value in process_locals.get(base.value, ())):
+            return f"{sub(base)}.locals.{value}"
         return f"{sub(base)}.{value}"
     if kind == "negate":
         return f"(negate {sub(terms[0])})"
@@ -239,7 +245,7 @@ def object_source(spec, models, points, processes=(), shared=None, atomic_types=
 def process_source(spec, shared, models, entry_point):
     for prop in spec.props:
         if prop.type_name not in VALUES or prop.type_name == "Unit":
-            raise prop.line.error("process properties must be primitive values")
+            raise prop.line.error("process locals must be primitive values")
     members = [f"{prop.name} :: {haskell_type(prop.type_name, prop.line)}" for prop in spec.props]
     local = record("Local", members) if members else "data Local = Local"
     initializers, assignments = initialized_props(spec.props, models)
@@ -247,9 +253,9 @@ def process_source(spec, shared, models, entry_point):
     bindings = ", ".join(f'({json.dumps("prop_" + prop.name)}, {VALUES[prop.type_name][0]} initial_{prop.name})'
                          for prop in spec.props)
     completed_fields = ", ".join(
-        f"{prop.name} = maybe proc.props.{prop.name} VM.{VALUES[prop.type_name][1]} "
+        f"{prop.name} = maybe proc.locals.{prop.name} VM.{VALUES[prop.type_name][1]} "
         f"(VM.completedLocal {json.dumps('prop_' + prop.name)} final)" for prop in spec.props)
-    completed_props = f", props = Local {{{completed_fields}}}" if completed_fields else ""
+    completed_locals = f", locals = Local {{{completed_fields}}}" if completed_fields else ""
     return f"""{{-# LANGUAGE DataKinds #-}}
 {{-# LANGUAGE FlexibleInstances #-}}
 {{-# LANGUAGE MultiParamTypeClasses #-}}
@@ -265,18 +271,18 @@ import qualified Verification.Steps as VM
 
 {local}
 
-{record(spec.name, ['id :: ID', f'steps :: [VM.Step {shared.type_name}.{shared.type_name}]', 'machine :: VM.Machine', 'props :: Local'])}
+{record(spec.name, ['id :: ID', f'steps :: [VM.Step {shared.type_name}.{shared.type_name}]', 'machine :: VM.Machine', 'locals :: Local'])}
 
 instance HasField "cursor" {spec.name} Cursor where
     getField proc = proc.machine.cursor
 
 completeProc :: {spec.name} -> VM.Machine -> {spec.name}
-completeProc proc final = proc {{machine = final{completed_props}}}
+completeProc proc final = proc {{machine = final{completed_locals}}}
 
 new{spec.name} :: Proof {spec.name}
 new{spec.name} = do
     identity <- newID
-{initializers}    pure {spec.name} {{id = identity, steps = {shared.type_name}.program, machine = start {entry_point} [{bindings}], props = {initial_local}}}
+{initializers}    pure {spec.name} {{id = identity, steps = {shared.type_name}.program, machine = start {entry_point} [{bindings}], locals = {initial_local}}}
 """
 
 
@@ -291,7 +297,7 @@ def scheduled_targets(line, keyword, slots, local=False):
 
 
 def main_body(section, processes, slots, shared, shared_model, models, local=False):
-    process_props = {name: {prop.name for prop in spec.props} for name, spec in processes.items()}
+    process_locals = {name: {prop.name for prop in spec.props} for name, spec in processes.items()}
     called_types = set()
     version = 0
     bindings = {"global": "global0"}
@@ -347,7 +353,7 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
             raise line.error("a void method does not return a value")
         current = bindings["global"]
         parameters = [receiver_expression(current, receiver_path),
-                      *(render(arg, line, bindings, process_props) for arg in args)]
+                      *(render(arg, line, bindings, process_locals) for arg in args)]
         argument = f"({', '.join(parameters)})" if args else parameters[0]
         version += 1
         receiver = f"receiver{version}"
@@ -377,14 +383,14 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
                 if not local:
                     raise line.error("local processes require a shared-only globals section")
                 local_processes[name] = process
-                process_props[name] = {prop.name for prop in process.props}
+                process_locals[name] = {prop.name for prop in process.props}
                 body.append(f"    {generated} <- onPath {process.name}.new{process.name}")
             elif expr.kind == "name" and expr.value in local_processes:
                 raise line.error("use the original process name instead of a process alias")
             elif expr.kind == "call" and expr.children[0].kind == "field":
                 emit_call(line, expr, generated)
             else:
-                value = render(expr, line, bindings, process_props)
+                value = render(expr, line, bindings, process_locals)
                 body.append(f"    let {generated} = {value}")
             bindings[name] = generated
         elif text.startswith("START "):
@@ -423,7 +429,7 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
             arity = 2 if name == "ensures_when" else 1
             if call.kind != "call" or call.children[0] != Expr("name", name) or len(call.children) != arity + 1:
                 raise line.error(f"expected {name}({'condition, ' if arity == 2 else ''}assertion)")
-            predicates = [f"(Atomic.asPredicate {render(arg, line, bindings, process_props)})"
+            predicates = [f"(Atomic.asPredicate {render(arg, line, bindings, process_locals)})"
                           for arg in call.children[1:]]
             result = f"guardAssertion {' '.join(predicates)}" if arity == 2 else predicates[0]
             assertion = f"assertion{line.number}"

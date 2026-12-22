@@ -1,7 +1,7 @@
-props:
+locals:
     payload: String = newString()
     ret: Int = newInt()
 
 entry():
-    self.ret = global.mailbox.deliver(self.payload)
-    self.ret = self.ret + 1
+    local.ret = global.mailbox.deliver(local.payload)
+    local.ret = local.ret + 1
