@@ -8,3 +8,4 @@ globals:
 
 scenario:
     race_writers
+    race_reader_writer
