@@ -6,7 +6,7 @@ PYTHON ?= python3
 JOBS ?= 4
 MAX_STEPS ?= 64
 export REPLAY REPLAY_FILE MAX_STEPS
-OBJ ?= fs/file
+OBJ ?= fs/inode
 OBJ_KEY := $(patsubst $(CURDIR)/%,%,$(abspath $(OBJ)))
 OBJ_OUTPUT := $(if $(filter /%,$(OBJ_KEY)),external$(OBJ_KEY),$(OBJ_KEY))
 GENERATED_DIR := build/generated/$(OBJ_OUTPUT)

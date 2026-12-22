@@ -62,7 +62,7 @@ runner reports each scenario's path counts and the combined totals; every
 scenario must have reachable paths and every checked path must prove. A replay
 worker reconstructs the common symbolic initial state independently. The
 legacy `globals:` and `main():` form with global process fields remains
-supported for Inode and existing infrastructure fixtures.
+supported for existing infrastructure fixtures.
 
 ## Instructions and execution position
 
@@ -253,20 +253,21 @@ not a module per path.
 
 `make test` runs Primitive and translator-infrastructure tests. Run
 `make -C translator test` for the generated-code fixtures, or select
-`CASE=Schedule`, `CASE=SpinLock` or `CASE=AtomicCalls`. File-level verification
-does not use a handwritten Haskell test suite. Run its `.spec` counterexamples
-explicitly with `make spec-test OBJ=fs/file`; this translates and executes every
-top-level `fs/file/tests/*.spec` and requires each one to produce a complete
-`refuted` result. `make test-all` runs `make test`, verifies every discovered
-object `__verify__.spec`, and then runs all object-level `.spec` test directories.
+`CASE=Schedule`, `CASE=SpinLock` or `CASE=AtomicCalls`. Object-level
+verification does not use a handwritten Haskell test suite. Run its `.spec`
+counterexamples explicitly with `make spec-test OBJ=fs/file` or
+`make spec-test OBJ=fs/inode`; this translates and executes every top-level
+`<OBJ>/tests/*.spec` and requires each one to produce a complete `refuted`
+result. `make test-all` runs `make test`, verifies every discovered object
+`__verify__.spec`, and then runs all object-level `.spec` test directories.
 Library objects are selected separately, for example
 `make -C library test CASE=AtomicBool` or `CASE=Steps`.
 
 The remaining Haskell suites check atomic state/identity, explicit nested pcs,
 deferred one-shot jumps, stack reuse, local-only loops, exact step bounds,
 process selection, replay, counters and lock behavior. Object behavior belongs
-to the object's `.spec` files: `fs/file/__verify__.spec` contains its positive
-contract, while `fs/file/tests/*.spec` contains intentionally invalid scenarios.
+to the object's `.spec` files: `<OBJ>/__verify__.spec` contains its positive
+contract, while `<OBJ>/tests/*.spec` contains intentionally invalid scenarios.
 
 Globals support one shared root object and one process type, with any number
 of instances. START must immediately precede JOIN with the same targets.
