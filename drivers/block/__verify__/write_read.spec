@@ -1,5 +1,7 @@
 main():
+    let index = newInt()
     let data = newStringOfLength(512)
-    global.disk.write(3, data)
-    let read_back = global.disk.read(3)
-    ensures(read_back == data)
+    let ret = global.disk.write(index, data)
+    let (rret, read_back) = global.disk.read(index)
+
+    ensures_when(ret == 0 && rret == 0, read_back == data)

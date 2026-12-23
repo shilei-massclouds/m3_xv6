@@ -1,15 +1,15 @@
 module Verification.Steps
     ( Cursor(..), RunState(..), Notification(..), Value(..), Frame(..), Machine(..), Step(..), Progress(..)
-    , defaultMaxSteps, start, bind, get, completedLocal, asInt, asString, asBool, asID
+    , defaultMaxSteps, start, bind, get, completedLocal, asInt, asString, asBool, asID, asTuple
     , advance, runProgram, wake
     ) where
 
 import Primitives.AtomicBool (BoolToken)
 import Primitives.ID (ID)
-import Primitives.IntToken (IntToken, Predicate)
+import Primitives.IntToken (IntToken, Predicate, Proof)
 import Primitives.StringToken (StringToken)
 import Data.List (isPrefixOf)
-import Verification.Paths (Paths, assertAt, branch, stopAtLimit, stopWaiting)
+import Verification.Paths (Paths, assertAt, branch, onPath, stopAtLimit, stopWaiting)
 
 data Cursor = At Int | Done deriving (Eq, Show)
 
@@ -17,7 +17,7 @@ data RunState = Running | BusyCheck deriving (Eq, Show)
 
 data Notification = Quiet | Broadcast deriving (Eq, Show)
 
-data Value = VInt IntToken | VString StringToken | VBool BoolToken | VID ID | VUnit
+data Value = VInt IntToken | VString StringToken | VBool BoolToken | VID ID | VUnit | VTuple [Value]
 
 data Frame = Frame
     { locals :: [(String, Value)]
@@ -43,6 +43,7 @@ data Step shared
     | Assert String (Frame -> Predicate)
     | Call Int [(String, Frame -> Value)] (Maybe String)
     | AtomicCall String Int [(String, Frame -> Value)] (Maybe String)
+    | Alloc String (Proof Value)
     | Return (Frame -> Value)
     | Goto Int
 
@@ -91,6 +92,10 @@ asBool _ = error "Expected Bool"
 asID :: Value -> ID
 asID (VID value) = value
 asID _ = error "Expected ID"
+
+asTuple :: Value -> [Value]
+asTuple (VTuple values) = values
+asTuple _ = error "Expected Tuple"
 
 advance :: Int -> Int -> [Step shared] -> Machine -> Paths (Progress shared)
 advance limit otherSteps program machine = case cursor machine of
@@ -156,6 +161,8 @@ advance limit otherSteps program machine = case cursor machine of
         AtomicCall label target values destination ->
             atomic label target (arguments frame values) (currentBindings frame)
                 (\value carried -> resumeCaller (pc + 1) destination frame callers value carried)
+        Alloc key allocator -> onPath allocator >>= \value ->
+            continue (tick (pc + 1) (bind key value frame : callers))
         Goto target -> continue (tick target (frame : callers))
         Return value -> case (returnTo frame, callers) of
             (Just (target, destination), caller : rest) ->

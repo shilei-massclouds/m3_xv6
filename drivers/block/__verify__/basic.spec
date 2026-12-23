@@ -1,6 +1,5 @@
 main():
-    let sector0 = global.disk.read(0)
-    ensures(sector0.len == 512)
+    let index = newInt()
+    let (ret, sector) = global.disk.read(index)
 
-    let sector7 = global.disk.read(7)
-    ensures(sector7.len == 512)
+    ensures_when(ret == 0, sector.len == 512)

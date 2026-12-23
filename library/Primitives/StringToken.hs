@@ -50,12 +50,13 @@ newStringToken = do
     Int.assume (size Int.>= 0)
     pure (StringToken [Piece source 0 size] (SBV.literal True) (Just source))
 
--- A fixed-length symbolic string: `length` bytes drawn from a fresh symbolic
--- source, so the content is unknown but the size is exact.
-newStringTokenOfLength :: Int -> Proof StringToken
+-- A fixed-length symbolic string: `size` bytes drawn from a fresh symbolic
+-- source, so the content is unknown but the length is exact. The length is
+-- itself a token, so it may be symbolic; its guard flows through the piece.
+newStringTokenOfLength :: IntToken -> Proof StringToken
 newStringTokenOfLength size = do
     source <- newID
-    pure (StringToken [Piece source 0 (fromInteger (toInteger size))] (SBV.literal True) (Just source))
+    pure (StringToken [Piece source 0 size] (SBV.literal True) (Just source))
 
 repeatByte :: Int -> IntToken -> StringToken
 repeatByte byte (IntToken size sizeGuard _) =

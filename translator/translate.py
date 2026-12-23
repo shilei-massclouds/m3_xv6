@@ -10,7 +10,7 @@ from pathlib import Path
 from string import Template
 
 from syntax import Expr, IDENTIFIER, Line, Section, SpecError, expression, sections, spec_imports
-from program import Compiler, TYPES, VALUES, signature
+from program import Compiler, TYPES, VALUES, signature, register_string_type
 
 
 CONSTRUCTORS = {"newInt": ("newIntToken", 0), "newIntAtLeast": ("newIntTokenAtLeast", 1),
@@ -34,7 +34,7 @@ class Field:
     initializer: Expr
     line: Line
     is_array: bool = False
-    array_count: int = 0
+    array_count: object = 0  # int (literal count) or Expr (self.<field> reference)
 
 
 @dataclass(frozen=True)
@@ -90,9 +90,13 @@ def fields(section):
 def array_count(initializer, line):
     if initializer.kind == "call" and initializer.children[0] == Expr("name", "newSectors"):
         args = initializer.children[1:]
-        if len(args) == 1 and args[0].kind == "integer" and int(args[0].value) > 0:
-            return int(args[0].value)
-    raise line.error("expected newSectors(N) with a positive literal count")
+        if len(args) == 1:
+            arg = args[0]
+            if arg.kind == "integer" and int(arg.value) > 0:
+                return int(arg.value)
+            if arg.kind == "field" and arg.children == (Expr("name", "self"),):
+                return arg
+    raise line.error("expected newSectors(N) with a positive literal count or self.<field>")
 
 
 def model(path, name):
@@ -161,7 +165,20 @@ def render(expr, line, bindings, process_locals=None):
 
 
 def haskell_type(type_name, line):
+    if isinstance(type_name, tuple):
+        return f"({', '.join(haskell_type(item, line) for item in type_name)})"
     return TYPES.get(type_name, f"{type_name}.{type_name}")
+
+
+def unwrap_result(result_type):
+    if isinstance(result_type, tuple):
+        variables = [f"v{index}" for index in range(len(result_type))]
+        body = f"({', '.join(f'{VALUES[token][1]} {variable}' for token, variable in zip(result_type, variables))})"
+        pattern = f"VTuple [{', '.join(variables)}]"
+        return f"case returnedValue of {pattern} -> {body}; _ -> error \"unexpected tuple result\""
+    if result_type != "Unit":
+        return f"{VALUES[result_type][1]} returnedValue"
+    return "()"
 
 
 def record(name, members):
@@ -188,13 +205,22 @@ def member_type(prop):
 def initialized_props(props, models):
     bindings = {}
     initializers = []
+    declared = {prop.name: prop for prop in props}
     for prop in props:
         if prop.is_array:
             element = models.get(prop.type_name)
             size = element_size(element) if element else None
             if size is None:
                 raise prop.line.error(f"array element {prop.type_name} must be one fixed-length string")
-            value = f"Strings.newStringTokenOfLength ({prop.array_count * size})"
+            if isinstance(prop.array_count, int):
+                count_code = str(prop.array_count)
+            else:
+                field_name = prop.array_count.value
+                target = declared.get(field_name)
+                if target is None or target.type_name != "Int":
+                    raise prop.line.error("array count must reference an Int field declared earlier")
+                count_code = bindings[field_name]
+            value = f"Strings.newStringTokenOfLength ({count_code} * {size})"
         elif prop.type_name in models:
             expected = Expr("call", children=(Expr("name", f"new{prop.type_name}"),))
             if prop.initializer != expected:
@@ -262,7 +288,7 @@ def object_source(spec, models, points, processes=(), shared=None, atomic_types=
         pattern = f"({', '.join(['receiver', *args])})" if args else "receiver"
         bindings = ', '.join(f'({json.dumps("arg_" + name)}, {VALUES[kind][0]} arg_{name})'
                              for name, kind in method.params)
-        unwrap = f"{VALUES[method.result][1]} returnedValue" if method.result != "Unit" else "()"
+        unwrap = unwrap_result(method.result)
         returned = "returnedValue" if method.result != "Unit" else "_"
         methods.append(f"{name} :: {input_type} -> Paths ({spec.name}, {result})\n"
                        f"{name} {pattern} = do\n"
@@ -412,6 +438,28 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
     for line in lines:
         text = line.text
         if text.startswith("let "):
+            tuple_match = re.fullmatch(r"let\s+\((.+)\)\s*=\s*(.+)", text)
+            if tuple_match:
+                names_text, source = tuple_match.groups()
+                subnames = [part.strip() for part in names_text.split(",")]
+                if len(subnames) < 2 or not all(re.fullmatch(r"[a-z][A-Za-z0-9_]*", part) for part in subnames):
+                    raise line.error("invalid tuple destructuring")
+                if any(part in local_processes for part in subnames):
+                    raise line.error("cannot rebind a process")
+                expr = expression(line, source)
+                if not (expr.kind == "call" and expr.children[0].kind == "field"):
+                    raise line.error("tuple destructuring requires a method call")
+                local_versions["_tuple"] = local_versions.get("_tuple", 0) + 1
+                tuple_var = f"value{local_versions['_tuple']}_tuple"
+                emit_call(line, expr, tuple_var)
+                subvars = []
+                for part in subnames:
+                    local_versions[part] = local_versions.get(part, 0) + 1
+                    generated_sub = f"value{local_versions[part]}_{part}"
+                    subvars.append(generated_sub)
+                    bindings[part] = generated_sub
+                body.append(f"    let ({', '.join(subvars)}) = {tuple_var}")
+                continue
             match = re.fullmatch(r"let\s+([a-z][A-Za-z0-9_]*)\s*=\s*(.+)", text)
             if not match or match[1] == "global":
                 raise line.error("expected a local binding with let")
@@ -811,6 +859,9 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
                 needed.add(prop.type_name)
                 todo.append(prop.type_name)
     models = {name: spec for name, spec in models.items() if name in needed}
+    string_types = {name: element_size(spec) for name, spec in models.items() if element_size(spec) is not None}
+    for name, size in string_types.items():
+        register_string_type(name, size)
     template = Template((template_dir / "Main.hs.in").read_text(encoding="utf-8"))
     main, shared, processes = main_source(entry, globals_, scenarios, models, template, source_dir)
     points = {line: number for number, line in enumerate(
@@ -821,7 +872,7 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
     current_locals = ({prop.name: prop.type_name for prop in processes[0].props}
                       if processes else {})
     for name, spec in models.items():
-        if spec.entry is None:
+        if spec.entry is None and name not in string_types:
             outputs[name], entries = object_source(spec, models, points,
                                                    processes if name == shared.type_name else (), shared,
                                                    atomic_types, current_locals)

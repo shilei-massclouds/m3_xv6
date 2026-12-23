@@ -144,7 +144,15 @@ class ExpressionParser:
         token = self.take()
         if token == "(":
             left = self.parse()
-            self.take(")")
+            if self.peek() == ",":
+                elements = [left]
+                while self.peek() == ",":
+                    self.take()
+                    elements.append(self.parse())
+                self.take(")")
+                left = Expr("tuple", children=tuple(elements))
+            else:
+                self.take(")")
         elif token == "-":
             left = Expr("negate", children=(self.parse(7),))
         elif re.fullmatch(IDENTIFIER, token):

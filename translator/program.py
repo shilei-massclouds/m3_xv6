@@ -12,6 +12,42 @@ TYPES = {"Int": "IntToken", "String": "Strings.StringToken", "Bool": "Atomic.Boo
 VALUES = {"Int": ("VInt", "asInt"), "String": ("VString", "asString"),
           "Bool": ("VBool", "asBool"), "ID": ("VID", "asID"), "Unit": ("VUnit", None)}
 
+# String-alias types (a model with one String field of fixed length), mapped to
+# StringToken. name -> element size. They normalize to "String" everywhere.
+STRING_TYPES = {}
+# Value constructors callable inside method bodies: name -> Haskell `Proof Value`
+# expression, allocated through the Alloc step.
+VALUE_CONSTRUCTORS = {"Int": "VInt <$> newIntToken", "String": "VString <$> Strings.newStringToken"}
+
+
+def register_string_type(name, size):
+    STRING_TYPES[name] = size
+    VALUE_CONSTRUCTORS[name] = f"VString <$> Strings.newStringTokenOfLength {size}"
+
+
+def normalize_type(token):
+    if isinstance(token, tuple):
+        return tuple(normalize_type(item) for item in token)
+    return "String" if token in STRING_TYPES else token
+
+
+def is_value_type(name):
+    return name in VALUES or name in STRING_TYPES
+
+
+def parse_type(text, line):
+    text = text.strip()
+    if text.startswith("(") and text.endswith(")"):
+        parts = [part.strip() for part in text[1:-1].split(",")]
+        if parts and all(re.fullmatch(IDENTIFIER, part) for part in parts):
+            for part in parts:
+                if not is_value_type(part):
+                    raise line.error(f"unsupported return type: {part}")
+            return tuple(normalize_type(part) for part in parts)
+    if re.fullmatch(IDENTIFIER, text) and is_value_type(text):
+        return normalize_type(text)
+    raise line.error(f"unsupported return type: {text}")
+
 
 def quoted(text):
     return json.dumps(text, ensure_ascii=False)
@@ -36,7 +72,7 @@ class Method:
 
 
 def signature(section):
-    match = re.fullmatch(rf"([a-z][A-Za-z0-9_]*)\((.*)\)(?:\s*->\s*({IDENTIFIER}))?:", section.header.text)
+    match = re.fullmatch(rf"([a-z][A-Za-z0-9_]*)\s*\(([^()]*)\)\s*(?:->\s*(.+))?:\s*", section.header.text)
     if not match:
         raise section.header.error("invalid method signature")
     name, parameters, result = match.groups()
@@ -44,13 +80,12 @@ def signature(section):
     names = {"self", "current"}
     for parameter in parameters.split(",") if parameters.strip() else []:
         match = re.fullmatch(rf"\s*([a-z][A-Za-z0-9_]*)\s*:\s*({IDENTIFIER})\s*", parameter)
-        if not match or match[1] in names or match[2] not in VALUES:
+        if not match or match[1] in names or not is_value_type(match[2]):
             raise section.header.error(f"invalid parameter: {parameter}")
         names.add(match[1])
-        params.append((match[1], match[2]))
-    if result and result not in VALUES:
-        raise section.header.error(f"unsupported return type: {result}")
-    return Method(name, params, result or "Unit", section)
+        params.append((match[1], normalize_type(match[2])))
+    result = parse_type(result, section.header) if result else "Unit"
+    return Method(name, params, result, section)
 
 
 class Compiler:
@@ -72,6 +107,7 @@ class Compiler:
         self.last_shared = None
         self.array_sizes = {}
         self.next_label = 0
+        self.next_alloc = 0
         self.collect(root, ())
 
     def element_size(self, model):
@@ -273,13 +309,44 @@ class Compiler:
             raise line.error("read each shared field into a local on a separate line")
         return token, code, reads
 
+    def compile_value(self, expr, env, receiver, line, reads):
+        """Compile an expression to (token, code), hoisting new<Type>() value
+        constructors into Alloc steps. Tuple literals compile to VTuple. Other
+        expressions delegate to value()."""
+        if expr.kind == "tuple":
+            compiled = [self.compile_value(term, env, receiver, line, reads) for term in expr.children]
+            return (tuple(token for token, _ in compiled),
+                    f"(VTuple [{', '.join(self.pack(token, code) for token, code in compiled)}])")
+        if expr.kind == "call" and expr.children[0].kind == "name":
+            callee = expr.children[0].value
+            if callee.startswith("new") and len(expr.children) == 1:
+                type_name = callee[3:]
+                if type_name in VALUE_CONSTRUCTORS:
+                    self.next_alloc += 1
+                    key = f"alloc_{type_name}_{self.next_alloc}"
+                    self.emit(f"Alloc {quoted(key)} ({VALUE_CONSTRUCTORS[type_name]})")
+                    return normalize_type(type_name), f"({VALUES[normalize_type(type_name)][1]} (get {quoted(key)} frame))"
+        return self.value(expr, env, receiver, line, reads)
+
     def pack(self, token, code):
+        if isinstance(token, tuple):
+            return code
         return "VUnit" if token == "Unit" else f"({VALUES[token][0]} {code})"
 
     def bind_expression(self, expr, env, receiver, line, key):
-        if expr.kind == "call" and expr.children[0] != Expr("name", "repeatByte"):
+        if expr.kind == "call" and expr.children[0].kind == "name":
+            callee = expr.children[0].value
+            if callee.startswith("new") and len(expr.children) == 1:
+                type_name = callee[3:]
+                if type_name in VALUE_CONSTRUCTORS:
+                    self.emit(f"Alloc {quoted(key)} ({VALUE_CONSTRUCTORS[type_name]})")
+                    return normalize_type(type_name)
+        if expr.kind == "call" and expr.children[0].kind == "field":
             return self.call(expr, env, receiver, line, key)
-        token, code, reads = self.expression(expr, env, receiver, line, True)
+        reads = []
+        token, code = self.compile_value(expr, env, receiver, line, reads)
+        if len(reads) > 1:
+            raise line.error("read each shared field into a local on a separate line")
         binding = f"bind {quoted(key)} {self.pack(token, code)} frame"
         if reads:
             self.shared(line, "read-" + ".".join(reads[0]), f"(shared, {binding})")
@@ -366,13 +433,25 @@ class Compiler:
                 falls = yes_falls or no_falls
             elif line.text == "RETURN" or line.text.startswith("RETURN "):
                 source = line.text.removeprefix("RETURN").strip()
-                token, code, reads = self.expression(expression(line, source), env, receiver, line, True) if source else ("Unit", "()", [])
-                if token != result_type:
-                    raise line.error(f"expected RETURN {result_type}, got {token}")
-                if reads:
-                    self.shared(line, "read-" + ".".join(reads[0]), f"(shared, bind \"return\" {self.pack(token, code)} frame)")
-                    code = f"({VALUES[token][1]} (get \"return\" frame))"
-                self.emit(f"Return ({local_function(self.pack(token, code))})")
+                if source:
+                    reads = []
+                    token, code = self.compile_value(expression(line, source), env, receiver, line, reads)
+                    if len(reads) > 1:
+                        raise line.error("read each shared field into a local on a separate line")
+                    if token != result_type:
+                        raise line.error(f"expected RETURN {result_type}, got {token}")
+                    if reads:
+                        self.shared(line, "read-" + ".".join(reads[0]),
+                                    f"(shared, bind \"return\" {self.pack(token, code)} frame)")
+                        if isinstance(token, tuple):
+                            code = '(get "return" frame)'
+                        else:
+                            code = f"({VALUES[token][1]} (get \"return\" frame))"
+                    self.emit(f"Return ({local_function(self.pack(token, code))})")
+                else:
+                    if "Unit" != result_type:
+                        raise line.error(f"expected RETURN {result_type}, got Unit")
+                    self.emit("Return (\\_ -> VUnit)")
                 falls = False
             elif line.text.startswith("ensures(") and line.text.endswith(")"):
                 token, code, _ = self.expression(expression(line, line.text[8:-1]), env, receiver, line)
