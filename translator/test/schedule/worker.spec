@@ -3,5 +3,5 @@ locals:
     ret: Int = newInt()
 
 entry():
-    local.ret = global.mailbox.deliver(local.payload)
-    local.ret = local.ret + 1
+    global.mailbox.deliver(current.payload)
+    current.ret = current.ret + 1

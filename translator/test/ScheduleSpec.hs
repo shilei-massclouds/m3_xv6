@@ -28,7 +28,7 @@ main = do
         forPaths (Generated.schedule [Generated.Worker0] initial) $ \onlyFirst ->
             case (onlyFirst.worker0.cursor, onlyFirst.worker1.cursor) of
                 (Worker.Done, Worker.At 0) -> do
-                    ensure (onlyFirst.worker0.locals.ret == initial.worker0.locals.payload.len + 1)
+                    ensure (onlyFirst.worker0.locals.ret == initial.worker0.locals.ret + initial.worker0.locals.payload.len + 1)
                     ensure (onlyFirst.worker1.locals.ret == initial.worker1.locals.ret)
                 _ -> error "Scheduling Worker0 should finish it without advancing Worker1."
         forPaths (Generated.schedule [Generated.Worker0, Generated.Worker1] initial) $ \both -> do
@@ -41,8 +41,8 @@ main = do
             ensure (both.worker1.id == initial.worker1.id)
             ensure (both.worker0.locals.payload == initial.worker0.locals.payload)
             ensure (both.worker1.locals.payload == initial.worker1.locals.payload)
-            ensure (both.worker0.locals.ret == initial.worker0.locals.payload.len + 1)
-            ensure (both.worker1.locals.ret == initial.worker1.locals.payload.len + 1)
+            ensure (both.worker0.locals.ret == initial.worker0.locals.ret + initial.worker0.locals.payload.len + 1)
+            ensure (both.worker1.locals.ret == initial.worker1.locals.ret + initial.worker1.locals.payload.len + 1)
     branchChecks
     conditionalChecks
     putStrLn "Schedule checks passed."

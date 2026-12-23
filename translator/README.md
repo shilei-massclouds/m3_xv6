@@ -65,11 +65,16 @@ legacy `globals:` and `main():` form with global process fields remains
 supported for existing infrastructure fixtures.
 
 Models with `entry()` are processes and declare their private fields under
-`locals:`; their entry code accesses them as `local.field`. Models without
-`entry()` are shared objects and declare their fields under `props:`; their
-methods access them as `self.field`. In process entries and `main()`,
-`global.` names the shared root object. `main()` reads a process's private
-fields through the process handle, for example `proc.ret`.
+`locals:`; process entry code and shared object methods access the current
+process's private fields as `current.field`. Models without `entry()` are
+shared objects and declare their fields under `props:`; their methods access
+the receiver as `self.field`. Shared object methods, process entries and
+`main()` can access the shared root object through `global.<root>`, for example
+`global.inode` or `global.file`. `main()` reads a process's private fields
+through the process handle, for example `proc.ret`. All process types in a
+verification must declare exactly the same `locals:` fields, types, order and
+initializers; shared methods can therefore type-check `current.field` without
+knowing which process type called them.
 
 ## Instructions and execution position
 
@@ -78,7 +83,9 @@ entry and the methods it calls. Processes share the generated program, but own
 separate `machine` states: a pc (`cursor`), Running/BusyCheck status, a call
 stack, locals/arguments and an instruction count. `proc.cursor` exposes the same pc as `proc.machine.cursor`.
 Calls push a frame with the return address and destination; returns restore the
-caller. Nested receiver paths are encoded in the compiled instruction targets,
+caller. Process private fields (`current.field`) travel with call frames and
+are copied back on return, so a shared object method can read and write them
+without adding a scheduling point. Nested receiver paths are encoded in the compiled instruction targets,
 so the pc also tracks progress inside `File.write` and `SpinLock.acquire`.
 
 Methods support `let`, shared-field assignments, nested method calls, `IF` with
@@ -174,11 +181,15 @@ keep their pcs and must actually retry the swap before proceeding. A failed
 retry returns to BusyCheck without issuing another notification. Ordinary
 `store` and `swap` do not wake processes. Finished processes remain finished.
 
-`current` is a reserved execution-context capability supplied by the interpreter
-inside nested calls; it cannot be shadowed by a parameter/local or stored as a
-spec value. Atomic primitives return state and control effects to the
-interpreter, which commits them to the executing process. A symbolic comparison
-of the old value and expected value explores both feasible outcomes.
+`current` is reserved and cannot be shadowed by a parameter/local or stored as
+a spec value. With a field, `current.field` reads or writes the executing
+process's private `locals:` field; this is a pure local access and does not
+create a scheduling point. As a bare value, `current` is the execution-context
+capability supplied by the interpreter inside nested calls and passed to
+`swap_until`, `store_notify` or `is_held`. Atomic primitives return state and
+control effects to the interpreter, which commits them to the executing
+process. A symbolic comparison of the old value and expected value explores
+both feasible outcomes.
 
 A lock does not combine its critical section into one instruction. The
 scheduler still explores individual accesses inside it, including another
@@ -276,9 +287,11 @@ object-valued parameters/returns, arbitrary object aliases, and locally
 constructed composite objects are not supported. Process locals remain
 private and available to the main verifier outside the scheduled region. An
 entry can assign to its own locals, for example
-`local.ret = global.inode.write(local.msg, local.offset)`. The assignment does
-not add a scheduling point; any shared accesses by the call still do. After
-JOIN, the main verifier sees the completed process's updated locals.
+`current.ret = global.inode.write(current.msg, current.offset)`. The assignment
+does not add a scheduling point; any shared accesses by the call still do.
+Shared object methods may also read or write `current.field` and `global.<root>`
+for the executing process and shared root. After JOIN, the main verifier sees
+the completed process's updated locals.
 
 In `main()`, `let result = global.object.method(...)` binds a method's return
 value. A standalone `global.object.method(...)` discards the return value.

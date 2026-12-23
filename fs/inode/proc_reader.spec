@@ -1,10 +1,11 @@
-
 locals:
-    offset: Int = newIntAtLeast(0)
-    size: Int = newIntAtLeast(0)
-    ret: String = newString()
+    msg: String = newString()
+    offset: Int = newInt()
+    size: Int = newInt()
+    ret: Int = newInt()
+    content: String = newString()
 
 entry():
     global.inode.lock.acquire()
-    local.ret = global.inode.read(local.offset, local.size)
+    current.content = global.inode.read(current.offset, current.size)
     global.inode.lock.release()

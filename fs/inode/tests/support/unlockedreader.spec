@@ -5,4 +5,4 @@ locals:
     size: Int = newInt()
 
 entry():
-    global.inode.read(local.offset, local.size)
+    global.inode.read(current.offset, current.size)

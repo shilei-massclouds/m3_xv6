@@ -8,6 +8,7 @@ import Primitives.AtomicBool (BoolToken)
 import Primitives.ID (ID)
 import Primitives.IntToken (IntToken, Predicate)
 import Primitives.StringToken (StringToken)
+import Data.List (isPrefixOf)
 import Verification.Control (Current, Effect(..), current)
 import Verification.Paths (Paths, assertAt, branch, stopAtLimit, stopWaiting)
 
@@ -65,6 +66,9 @@ wake machine = case cursor machine of
 bind :: String -> Value -> Frame -> Frame
 bind name value frame = frame {locals = (name, value) : filter ((/= name) . fst) (locals frame)}
 
+currentBindingsOf :: [(String, Value)] -> [(String, Value)]
+currentBindingsOf bindings = filter (("current." `isPrefixOf`) . fst) bindings
+
 get :: String -> Frame -> Value
 get name frame = maybe (error ("Missing local: " ++ name)) id (lookup name (locals frame))
 
@@ -110,16 +114,20 @@ advance limit otherSteps program machine = case cursor machine of
         , schedulerSteps = schedulerSteps machine + 1
         }
     arguments frame = map (\(name, value) -> (name, value frame))
-    atomic label target values resume = pure $ Suspended label machine $ \context shared -> do
-        let entered = (start target values) {instructionsRun = instructionsRun machine + 1}
+    currentBindings frame = currentBindingsOf (locals frame)
+    atomic label target values carried resume = pure $ Suspended label machine $ \context shared -> do
+        let entered = (start target (values ++ carried)) {instructionsRun = instructionsRun machine + 1}
         (updated, final, notification) <- drain context limit 0 program shared entered
-        let resumed = resume (returnedValue final)
+        let carriedBack = maybe [] currentBindingsOf (savedEntryLocals final)
+            resumed = resume (returnedValue final) carriedBack
         pure (updated, resumed
             { instructionsRun = instructionsRun final
             , schedulerSteps = schedulerSteps machine + 1
             }, notification)
-    resumeCaller target destination caller rest value =
-        tick target (maybe caller (\name -> bind name value caller) destination : rest)
+    resumeCaller target destination caller rest value carried =
+        let resumedCaller = foldr (\(name, binding) frame -> bind name binding frame) caller carried
+            boundCaller = maybe resumedCaller (\name -> bind name value resumedCaller) destination
+        in tick target (boundCaller : rest)
     saveEntry frame updated = case savedEntryLocals updated of
         Nothing -> updated {savedEntryLocals = Just (locals frame)}
         Just _ -> updated
@@ -152,14 +160,15 @@ advance limit otherSteps program machine = case cursor machine of
             assertAt source (condition frame)
             continue (tick (pc + 1) (frame : callers))
         Call target values destination ->
-            let callee = Frame (arguments frame values) (Just (pc + 1, destination))
+            let callee = Frame (arguments frame values ++ currentBindings frame) (Just (pc + 1, destination))
             in continue (tick target (callee : frame : callers))
         AtomicCall label target values destination ->
-            atomic label target (arguments frame values) (resumeCaller (pc + 1) destination frame callers)
+            atomic label target (arguments frame values) (currentBindings frame)
+                (\value carried -> resumeCaller (pc + 1) destination frame callers value carried)
         Goto target -> continue (tick target (frame : callers))
         Return value -> case (returnTo frame, callers) of
             (Just (target, destination), caller : rest) ->
-                continue (resumeCaller target destination caller rest (value frame))
+                continue (resumeCaller target destination caller rest (value frame) (currentBindings frame))
             (Nothing, []) -> pure (Completed (finish frame (value frame)))
             _ -> error "Invalid return frame"
 

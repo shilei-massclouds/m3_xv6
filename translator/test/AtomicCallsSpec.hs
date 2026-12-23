@@ -11,7 +11,7 @@ main = do
     (setup, paths) <- checkTraces Nothing Generated.verification
     let workerPaths = [(trace, results) | (trace, results) <- paths, "scenario:workers " `isPrefixOf` trace]
         mixedPaths = [(trace, results) | (trace, results) <- paths, "scenario:worker_observer " `isPrefixOf` trace]
-        increment slot = slot ++ ":worker.spec:4:atomic-increment"
+        increment slot = slot ++ ":worker.spec:5:atomic-increment"
         observe slot = slot ++ ":counter.spec:13:read-value"
         accesses slot = [increment slot, observe slot]
         workerAccesses slot trace = filter (isPrefixOf (slot ++ ":")) (words trace)

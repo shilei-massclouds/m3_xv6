@@ -15,7 +15,7 @@ main():
     JOIN writer, reader
 
     let writer_ret = writer.ret
-    let reader_ret = reader.ret
+    let reader_content = reader.content
     let new_size = global.inode.size()
     global.inode.lock.acquire()
     let new_content = global.inode.read(0, new_size)
@@ -27,6 +27,6 @@ main():
         new_content[writer_offset:(writer_offset + writer_msg.len)] == writer_msg
     )
     ensures(
-        reader_ret == old_content[reader_offset:(reader_offset + reader_size)] ||
-        reader_ret == new_content[reader_offset:(reader_offset + reader_size)]
+        reader_content == old_content[reader_offset:(reader_offset + reader_size)] ||
+        reader_content == new_content[reader_offset:(reader_offset + reader_size)]
     )

@@ -5,4 +5,4 @@ locals:
     offset: Int = newIntAtLeast(0)
 
 entry():
-    global.file.inode.write(local.msg, local.offset)
+    global.file.inode.write(current.msg, current.offset)

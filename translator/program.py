@@ -22,6 +22,11 @@ def local_function(code):
     return f"\\{argument} -> {code}"
 
 
+def nested_method_name(path, name):
+    encoded = "".join(f"{len(part)}{part}" for part in path)
+    return f"call_{encoded}_{name}"
+
+
 @dataclass
 class Method:
     name: str
@@ -36,7 +41,7 @@ def signature(section):
         raise section.header.error("invalid method signature")
     name, parameters, result = match.groups()
     params = []
-    names = {"self", "local", "current"}
+    names = {"self", "current"}
     for parameter in parameters.split(",") if parameters.strip() else []:
         match = re.fullmatch(rf"\s*([a-z][A-Za-z0-9_]*)\s*:\s*({IDENTIFIER})\s*", parameter)
         if not match or match[1] in names or match[2] not in VALUES:
@@ -49,10 +54,17 @@ def signature(section):
 
 
 class Compiler:
-    def __init__(self, root, models, points, parse_body, conditional, processes=(), shared_name=None, atomic_types=None):
+    def __init__(self, root, models, points, parse_body, conditional, processes=(), shared_name=None,
+                 atomic_types=None, current_locals=None, skip_global=False):
         self.root, self.models, self.points = root, models, points
         self.parse_body, self.conditional = parse_body, conditional
         self.processes, self.shared_name = processes, shared_name
+        self.skip_global = skip_global
+        self.current_locals = dict(current_locals or {})
+        if not self.current_locals:
+            for process in processes:
+                for prop in process.props:
+                    self.current_locals[prop.name] = prop.type_name
         self.entry_points = {}
         self.atomic_types = atomic_types or {}
         self.code, self.labels, self.methods, self.receivers = [], {}, {}, {}
@@ -91,11 +103,14 @@ class Compiler:
     def build(self):
         for process in self.processes:
             self.entry_points[process.name] = len(self.code)
-            env = {f"local.{prop.name}": (prop.type_name, f"prop_{prop.name}") for prop in process.props}
+            env = {f"current.{prop.name}": (prop.type_name, f"current.{prop.name}") for prop in process.props}
             if self.block(self.parse_body(process.entry), env, None, "Unit"):
                 self.emit("Return (\\_ -> VUnit)")
         for (path, _), (method, label) in self.methods.items():
             self.mark(label)
+            if self.skip_global and any(re.search(r"\bglobal\b", line.text) for line in method.section.body):
+                self.emit('Local (\\_ -> error "global access requires the verification root")')
+                continue
             env = {name: (kind, f"arg_{name}") for name, kind in method.params}
             if self.block(self.parse_body(method.section), env, path, method.result):
                 if method.result != "Unit":
@@ -107,15 +122,20 @@ class Compiler:
     def object_path(self, expr, receiver, line):
         if expr == Expr("name", "self") and receiver is not None:
             return receiver
-        if (expr == Expr("field", self.shared_name, (Expr("name", "global"),))
-                and receiver is None and self.shared_name):
-            return ()
+        if expr.kind == "field" and expr.children == (Expr("name", "global"),):
+            root = self.receivers.get(())
+            if self.shared_name and expr.value == self.shared_name:
+                return ()
+            if root and any(prop.name == expr.value for prop in root.props):
+                return (expr.value,)
+            if root and expr.value.casefold() == root.name.casefold():
+                return ()
         if expr.kind == "field":
             parent = self.object_path(expr.children[0], receiver, line)
             model = self.receivers.get(parent)
             if model and (expr.value == "id" or any(prop.name == expr.value for prop in model.props)):
                 return (*parent, expr.value)
-        raise line.error("expected a field or method on the shared receiver")
+        raise line.error("expected a field or method on self or global")
 
     def field_type(self, path, line):
         parent = self.receivers.get(path[:-1])
@@ -152,7 +172,7 @@ class Compiler:
             return "Int", value
         if kind == "name":
             if value == "current":
-                raise line.error("current is the reserved execution context for swap_until")
+                raise line.error("current is only valid as a process local field or as the last argument to swap_until/store_notify/is_held")
             if value in {"True", "False"}:
                 return "Bool", f"(Atomic.boolean {value})"
             if value in env:
@@ -160,16 +180,13 @@ class Compiler:
                 return token, f"({VALUES[token][1]} (get {quoted(key)} frame))"
             raise line.error(f"unknown local: {value}")
         if kind == "field":
-            if terms == (Expr("name", "local"),):
-                if receiver is not None:
-                    raise line.error("local is only available in process entry")
-                key = f"local.{value}"
-                if key in env:
-                    token, name = env[key]
-                    return token, f"({VALUES[token][1]} (get {quoted(name)} frame))"
-                raise line.error(f"unknown process local: {key}")
+            if terms == (Expr("name", "current"),):
+                token = self.current_locals.get(value)
+                if token is None:
+                    raise line.error(f"unknown current local: current.{value}")
+                return token, f"({VALUES[token][1]} (get {quoted('current.' + value)} frame))"
             if terms == (Expr("name", "self"),) and receiver is None:
-                raise line.error("self is only available in shared object methods; use local.<field> in process entry")
+                raise line.error("self is only available in shared object methods; use current.<field> for process locals or global.<object> for shared objects")
             if value == "len":
                 token, code = sub(terms[0])
                 expect(token, "String")
@@ -242,7 +259,8 @@ class Compiler:
     def shared(self, line, operation, body, controlled=False):
         instruction = "SharedControl" if controlled else "Shared"
         point = f" {self.points.get(line, 0)}" if controlled else ""
-        context = "current" if re.search(r"\bcurrent\b", body) else "_"
+        unquoted = re.sub(r'"(?:\\.|[^"\\])*"', '""', body)
+        context = "current" if re.search(r"\bcurrent\b", unquoted) else "_"
         self.emit(f"{instruction} {quoted(f'{line.path.name}:{line.number}:{operation}')}{point} (\\{context} shared frame -> {body})")
 
     def call(self, expr, env, receiver, line, destination=None):
@@ -349,29 +367,35 @@ class Compiler:
                 self.emit(f"Assert {source} ({local_function('Atomic.asPredicate ' + code)})")
             else:
                 match = re.fullmatch(r"let\s+([a-z][A-Za-z0-9_]*)\s*=\s*(.+)", line.text)
-                assignment = re.fullmatch(r"((?:self|local)(?:\.[a-z][A-Za-z0-9_]*)+)\s*=\s*(.+)", line.text)
+                assignment = re.fullmatch(r"((?:self|current|global)(?:\.[a-z][A-Za-z0-9_]*)+)\s*=\s*(.+)", line.text)
                 if match:
                     name, rhs = match.groups()
-                    if name in {"self", "local", "current"}:
+                    if name in {"self", "current", "global"}:
                         raise line.error(f"{name} is reserved")
                     key = f"local_{line.path.stem}_{line.number}_{name}"
                     token = self.bind_expression(expression(line, rhs), env, receiver, line, key)
                     env[name] = (token, key)
                 elif assignment:
                     lhs, rhs = assignment.groups()
-                    if lhs.startswith("local."):
-                        if receiver is not None:
-                            raise line.error("local is only available in process entry")
-                        if lhs not in env:
-                            raise line.error(f"unknown process local: {lhs}")
-                        expected, key = env[lhs]
+                    lhs_expr = expression(line, lhs)
+                    base = lhs_expr
+                    while base.kind == "field":
+                        base = base.children[0]
+                    if base == Expr("name", "current"):
+                        if lhs_expr.children[0] != Expr("name", "current"):
+                            raise line.error("current fields are primitive values")
+                        field = lhs_expr.value
+                        expected = self.current_locals.get(field)
+                        if expected is None:
+                            raise line.error(f"unknown current local: current.{field}")
+                        key = f"current.{field}"
                         token = self.bind_expression(expression(line, rhs), env, receiver, line, key)
                         if expected != token:
-                            raise line.error(f"expected {expected} for {lhs}, got {token}")
+                            raise line.error(f"expected {expected} for current.{field}, got {token}")
                     else:
-                        if receiver is None:
-                            raise line.error("self is only available in shared object methods; use local.<field> in process entry")
-                        path = self.object_path(expression(line, lhs), receiver, line)
+                        if base == Expr("name", "self") and receiver is None:
+                            raise line.error("self is only available in shared object methods; use current.<field> for process locals or global.<object> for shared objects")
+                        path = self.object_path(lhs_expr, receiver, line)
                         expected = self.field_type(path, line)
                         token, code, _ = self.expression(expression(line, rhs), env, receiver, line)
                         if expected != token or token == "ID":

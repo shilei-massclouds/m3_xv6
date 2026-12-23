@@ -3,4 +3,4 @@ locals:
 
 entry():
     let result = global.counter.observe()
-    local.ret = result
+    current.ret = result

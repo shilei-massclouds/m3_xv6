@@ -3,4 +3,4 @@ locals:
     msg: String = newString()
 
 entry():
-    global.file.write(local.msg)
+    global.file.write(current.msg)

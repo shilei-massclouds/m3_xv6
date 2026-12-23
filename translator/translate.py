@@ -201,9 +201,9 @@ def parse_method_body(section):
     return statements
 
 
-def object_source(spec, models, points, processes=(), shared=None, atomic_types=None):
+def object_source(spec, models, points, processes=(), shared=None, atomic_types=None, current_locals=None):
     compiler = Compiler(spec, models, points, parse_method_body, Conditional, processes,
-                        shared.name if shared else None, atomic_types)
+                        shared.name if shared else None, atomic_types, current_locals)
     code = compiler.build()
     methods = []
     names = []
@@ -250,11 +250,11 @@ def process_source(spec, shared, models, entry_point):
     local = record("Local", members) if members else "data Local = Local"
     initializers, assignments = initialized_props(spec.props, models)
     initial_local = f"Local {{{', '.join(assignments)}}}" if assignments else "Local"
-    bindings = ", ".join(f'({json.dumps("prop_" + prop.name)}, {VALUES[prop.type_name][0]} initial_{prop.name})'
+    bindings = ", ".join(f'({json.dumps("current." + prop.name)}, {VALUES[prop.type_name][0]} initial_{prop.name})'
                          for prop in spec.props)
     completed_fields = ", ".join(
         f"{prop.name} = maybe proc.locals.{prop.name} VM.{VALUES[prop.type_name][1]} "
-        f"(VM.completedLocal {json.dumps('prop_' + prop.name)} final)" for prop in spec.props)
+        f"(VM.completedLocal {json.dumps('current.' + prop.name)} final)" for prop in spec.props)
     completed_locals = f", locals = Local {{{completed_fields}}}" if completed_fields else ""
     return f"""{{-# LANGUAGE DataKinds #-}}
 {{-# LANGUAGE FlexibleInstances #-}}
@@ -566,6 +566,23 @@ setShared :: {shared.type_name} -> Global -> Global
 setShared object global = global {{{shared.name} = object}}"""
 
 
+def validate_process_locals(processes, path):
+    for spec in processes:
+        for prop in spec.props:
+            if prop.type_name not in VALUES or prop.type_name == "Unit":
+                raise prop.line.error("process locals must be primitive values")
+    if len(processes) < 2:
+        return
+    def declaration(spec):
+        return [(prop.name, prop.type_name, prop.initializer) for prop in spec.props]
+    baseline = processes[0]
+    expected = declaration(baseline)
+    for spec in processes[1:]:
+        if declaration(spec) != expected:
+            raise SpecError(f"{path}: all process types must declare identical locals; "
+                            f"{baseline.name} and {spec.name} differ")
+
+
 def main_source(path, globals_, scenarios, models, template, replay_object):
     for field in globals_:
         if field.type_name not in models:
@@ -594,6 +611,8 @@ def main_source(path, globals_, scenarios, models, template, replay_object):
         called_types.update(calls)
         process_types.update(spec.name for spec in local_processes.values())
         trace_slots.update(local_processes)
+    active_processes = [models[name] for name in sorted(process_types)]
+    validate_process_locals(active_processes, path)
     if local:
         process_import = "".join(f"import qualified {name}\n" for name in sorted(process_types))
         scheduler = local_scheduler(shared_field)
@@ -640,7 +659,7 @@ def main_source(path, globals_, scenarios, models, template, replay_object):
                                guard_import="guardAssertion, " if "guardAssertion " in body + scenario_functions else "",
                                trace_statements=trace_statements, body=body,
                                replay_object=json.dumps(shlex.quote(str(replay_object)), ensure_ascii=False))
-    return main, shared_field, [models[name] for name in sorted(process_types)]
+    return main, shared_field, active_processes
 
 
 def executable_package(output_dir, modules):
@@ -749,10 +768,13 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
          if re.fullmatch(r"IF\s+(.+):", line.text) or re.search(r"\.swap_until\s*\(", line.text)), 1)}
     outputs = {}
     entry_points = {}
+    current_locals = ({prop.name: prop.type_name for prop in processes[0].props}
+                      if processes else {})
     for name, spec in models.items():
         if spec.entry is None:
             outputs[name], entries = object_source(spec, models, points,
-                                                   processes if name == shared.type_name else (), shared, atomic_types)
+                                                   processes if name == shared.type_name else (), shared,
+                                                   atomic_types, current_locals)
             entry_points.update(entries)
     for process in processes:
         outputs[process.name] = process_source(process, shared, models, entry_points[process.name])
