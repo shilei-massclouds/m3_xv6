@@ -164,11 +164,22 @@ class ExpressionParser:
                 left = Expr("field", field, (left,))
             elif token == "[":
                 self.take()
-                start = Expr("integer", "0") if self.peek() == ":" else self.parse()
-                self.take(":")
-                end = () if self.peek() == "]" else (self.parse(),)
-                self.take("]")
-                left = Expr("slice", children=(left, start, *end))
+                if self.peek() == ":":
+                    start = Expr("integer", "0")
+                    self.take(":")
+                    end = () if self.peek() == "]" else (self.parse(),)
+                    self.take("]")
+                    left = Expr("slice", children=(left, start, *end))
+                else:
+                    first = self.parse()
+                    if self.peek() == ":":
+                        self.take(":")
+                        end = () if self.peek() == "]" else (self.parse(),)
+                        self.take("]")
+                        left = Expr("slice", children=(left, first, *end))
+                    else:
+                        self.take("]")
+                        left = Expr("index", children=(left, first))
             elif token == "(":
                 self.take()
                 args = []

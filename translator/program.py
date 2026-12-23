@@ -70,8 +70,19 @@ class Compiler:
         self.code, self.labels, self.methods, self.receivers = [], {}, {}, {}
         self.named_labels = {}
         self.last_shared = None
+        self.array_sizes = {}
         self.next_label = 0
         self.collect(root, ())
+
+    def element_size(self, model):
+        if not model or len(model.props) != 1 or model.props[0].type_name != "String":
+            return None
+        initializer = model.props[0].initializer
+        if initializer.kind == "call" and initializer.children[0] == Expr("name", "newStringOfLength"):
+            args = initializer.children[1:]
+            if len(args) == 1 and args[0].kind == "integer":
+                return int(args[0].value)
+        return None
 
     def collect(self, model, path):
         self.receivers[path] = model
@@ -82,7 +93,13 @@ class Compiler:
                 raise section.header.error(f"duplicate method: {method.name}")
             self.methods[key] = (method, self.label())
         for prop in model.props:
-            if prop.type_name in self.models:
+            if prop.is_array:
+                element = self.models.get(prop.type_name)
+                size = self.element_size(element)
+                if size is None:
+                    raise prop.line.error(f"array element {prop.type_name} must be one fixed-length string")
+                self.array_sizes[(*path, prop.name)] = size
+            elif prop.type_name in self.models:
                 child = self.models[prop.type_name]
                 if child.entry is not None:
                     raise prop.line.error("processes cannot be object properties")
@@ -148,7 +165,7 @@ class Compiler:
                 return "ID"
             for prop in parent.props:
                 if prop.name == path[-1]:
-                    return prop.type_name
+                    return "String" if prop.is_array else prop.type_name
         raise line.error(f"unknown property: {'.'.join(path)}")
 
     def access(self, path):
@@ -201,6 +218,16 @@ class Compiler:
                 raise line.error("read primitive fields into locals; objects remain shared receivers")
             reads.append(path)
             return token, self.access(path)
+        if kind == "index":
+            array_path = self.object_path(terms[0], receiver, line)
+            size = self.array_sizes.get(array_path)
+            if size is None:
+                raise line.error("indexing a non-array field")
+            index_token, index_code = sub(terms[1])
+            expect(index_token, "Int")
+            reads.append(array_path)
+            return "String", (f"(Strings.slice (({index_code}) * {size}) "
+                              f"((({index_code}) + 1) * {size}) {self.access(array_path)})")
         if kind == "negate":
             token, code = sub(terms[0])
             expect(token, "Int")
@@ -377,6 +404,7 @@ class Compiler:
                 falls = False
             else:
                 match = re.fullmatch(r"let\s+([a-z][A-Za-z0-9_]*)\s*=\s*(.+)", line.text)
+                array_assignment = re.fullmatch(r"((?:self|current|global)(?:\.[a-z][A-Za-z0-9_]*)+\[[^:\]]+\])\s*=\s*(.+)", line.text)
                 assignment = re.fullmatch(r"((?:self|current|global)(?:\.[a-z][A-Za-z0-9_]*)+)\s*=\s*(.+)", line.text)
                 if match:
                     name, rhs = match.groups()
@@ -385,6 +413,25 @@ class Compiler:
                     key = f"local_{line.path.stem}_{line.number}_{name}"
                     token = self.bind_expression(expression(line, rhs), env, receiver, line, key)
                     env[name] = (token, key)
+                elif array_assignment:
+                    lhs, rhs = array_assignment.groups()
+                    lhs_expr = expression(line, lhs)
+                    array_path = self.object_path(lhs_expr.children[0], receiver, line)
+                    size = self.array_sizes.get(array_path)
+                    if size is None:
+                        raise line.error("indexing a non-array field")
+                    index_token, index_code = self.expression(lhs_expr.children[1], env, receiver, line)[:2]
+                    if index_token != "Int":
+                        raise line.error("array index must be Int")
+                    token, code = self.expression(expression(line, rhs), env, receiver, line)[:2]
+                    if token != "String":
+                        raise line.error("array element must be String")
+                    access = self.access(array_path)
+                    replacement = (f"((Strings.slice 0 (({index_code}) * {size}) {access}) "
+                                   f"Strings.++ {code} Strings.++ "
+                                   f"(Strings.sliceFrom ((({index_code}) + 1) * {size}) {access}))")
+                    self.shared(line, "write-" + ".".join(array_path),
+                                f"({self.update(array_path, replacement)}, frame)")
                 elif assignment:
                     lhs, rhs = assignment.groups()
                     lhs_expr = expression(line, lhs)

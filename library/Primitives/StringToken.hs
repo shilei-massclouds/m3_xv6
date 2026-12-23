@@ -6,6 +6,7 @@ module Primitives.StringToken
     ( StringToken
     , StringEquality
     , newStringToken
+    , newStringTokenOfLength
     , repeatByte
     , stringTokenID
     , (++)
@@ -48,6 +49,13 @@ newStringToken = do
     size <- Int.symbolicInt Nothing ("string" Prelude.++ show sourceNumber Prelude.++ ".len")
     Int.assume (size Int.>= 0)
     pure (StringToken [Piece source 0 size] (SBV.literal True) (Just source))
+
+-- A fixed-length symbolic string: `length` bytes drawn from a fresh symbolic
+-- source, so the content is unknown but the size is exact.
+newStringTokenOfLength :: Int -> Proof StringToken
+newStringTokenOfLength size = do
+    source <- newID
+    pure (StringToken [Piece source 0 (fromInteger (toInteger size))] (SBV.literal True) (Just source))
 
 repeatByte :: Int -> IntToken -> StringToken
 repeatByte byte (IntToken size sizeGuard _) =

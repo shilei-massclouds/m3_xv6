@@ -15,7 +15,8 @@ from program import Compiler, TYPES, VALUES, signature
 
 CONSTRUCTORS = {"newInt": ("newIntToken", 0), "newIntAtLeast": ("newIntTokenAtLeast", 1),
                 "newIntInRange": ("newIntTokenInRange", 2),
-                "newString": ("Strings.newStringToken", 0), "repeatByte": ("Strings.repeatByte", 2),
+                "newString": ("Strings.newStringToken", 0), "newStringOfLength": ("Strings.newStringTokenOfLength", 1),
+                "repeatByte": ("Strings.repeatByte", 2),
                 "newAtomicBool": ("Atomic.newAtomicBool", 0)}
 OPERATORS = {"++": "Strings.++", "!=": "/="}
 ATOMIC_PRIMITIVES = {"IntToken", "StringToken", "AtomicBool", "BoolToken", "ID"}
@@ -32,6 +33,8 @@ class Field:
     type_name: str
     initializer: Expr
     line: Line
+    is_array: bool = False
+    array_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -63,6 +66,16 @@ def fields(section):
     result = []
     names = {"id"}
     for line in section.flat_body():
+        match = re.fullmatch(rf"([a-z][A-Za-z0-9_]*)\s*:\s*\[({IDENTIFIER})\]\s*=\s*(.+)", line.text)
+        if match:
+            name, type_name, initializer = match.groups()
+            if name in names:
+                raise line.error(f"duplicate or reserved field: {name}")
+            names.add(name)
+            initializer_expr = expression(line, initializer)
+            result.append(Field(name, type_name, initializer_expr, line,
+                                is_array=True, array_count=array_count(initializer_expr, line)))
+            continue
         match = re.fullmatch(rf"([a-z][A-Za-z0-9_]*)\s*:\s*({IDENTIFIER})\s*=\s*(.+)", line.text)
         if not match:
             raise line.error("expected a named field with a type and initializer")
@@ -72,6 +85,14 @@ def fields(section):
         names.add(name)
         result.append(Field(name, type_name, expression(line, initializer), line))
     return result
+
+
+def array_count(initializer, line):
+    if initializer.kind == "call" and initializer.children[0] == Expr("name", "newSectors"):
+        args = initializer.children[1:]
+        if len(args) == 1 and args[0].kind == "integer" and int(args[0].value) > 0:
+            return int(args[0].value)
+    raise line.error("expected newSectors(N) with a positive literal count")
 
 
 def model(path, name):
@@ -147,11 +168,34 @@ def record(name, members):
     return f"data {name} = {name} {{\n    " + ",\n    ".join(members) + "\n}"
 
 
+def element_size(model):
+    if not model or len(model.props) != 1 or model.props[0].type_name != "String":
+        return None
+    initializer = model.props[0].initializer
+    if initializer.kind == "call" and initializer.children[0] == Expr("name", "newStringOfLength"):
+        args = initializer.children[1:]
+        if len(args) == 1 and args[0].kind == "integer":
+            return int(args[0].value)
+    return None
+
+
+def member_type(prop):
+    if prop.is_array:
+        return "Strings.StringToken"
+    return haskell_type(prop.type_name, prop.line)
+
+
 def initialized_props(props, models):
     bindings = {}
     initializers = []
     for prop in props:
-        if prop.type_name in models:
+        if prop.is_array:
+            element = models.get(prop.type_name)
+            size = element_size(element) if element else None
+            if size is None:
+                raise prop.line.error(f"array element {prop.type_name} must be one fixed-length string")
+            value = f"Strings.newStringTokenOfLength ({prop.array_count * size})"
+        elif prop.type_name in models:
             expected = Expr("call", children=(Expr("name", f"new{prop.type_name}"),))
             if prop.initializer != expected:
                 raise prop.line.error(f"expected new{prop.type_name}()")
@@ -227,7 +271,7 @@ def object_source(spec, models, points, processes=(), shared=None, atomic_types=
     if set(names) & {"program", f"new{spec.name}"}:
         raise SpecError(f"{spec.name}: method name conflicts with generated code")
     imports = sorted({model.name for model in compiler.receivers.values()} - {spec.name})
-    members = ["id :: ID"] + [f"{prop.name} :: {haskell_type(prop.type_name, prop.line)}" for prop in spec.props]
+    members = ["id :: ID"] + [f"{prop.name} :: {member_type(prop)}" for prop in spec.props]
     initializers, assignments = initialized_props(spec.props, models)
     fields_text = ", ".join(["id = identity", *assignments])
     exports = ", ".join([f"{spec.name}(..)", f"new{spec.name}", "program", *(f"{spec.name}.{name}" for name in names)])
@@ -391,7 +435,13 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
                 emit_call(line, expr, generated)
             else:
                 value = render(expr, line, bindings, process_locals)
-                body.append(f"    let {generated} = {value}")
+                proof_constructor = (expr.kind == "call" and expr.children[0].kind == "name"
+                                     and expr.children[0].value in CONSTRUCTORS
+                                     and expr.children[0].value != "repeatByte")
+                if proof_constructor:
+                    body.append(f"    {generated} <- onPath {value}")
+                else:
+                    body.append(f"    let {generated} = {value}")
             bindings[name] = generated
         elif text.startswith("START "):
             available = {name: name for name in local_processes} if local else slots
