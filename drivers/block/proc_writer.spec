@@ -1,6 +1,6 @@
 locals:
     sector_no: Int = newInt()
-    bytes: String = newStringOfLength(512)
+    bytes: Sector = newSector()
 
 entry():
     global.disk.lock.acquire()

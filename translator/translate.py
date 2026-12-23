@@ -10,7 +10,7 @@ from pathlib import Path
 from string import Template
 
 from syntax import Expr, IDENTIFIER, Line, Section, SpecError, expression, sections, spec_imports
-from program import Compiler, TYPES, VALUES, signature, register_string_type
+from program import Compiler, TYPES, VALUES, signature, register_string_type, normalize_type, STRING_TYPES
 
 
 CONSTRUCTORS = {"newInt": ("newIntToken", 0), "newIntAtLeast": ("newIntTokenAtLeast", 1),
@@ -221,6 +221,11 @@ def initialized_props(props, models):
                     raise prop.line.error("array count must reference an Int field declared earlier")
                 count_code = bindings[field_name]
             value = f"Strings.newStringTokenOfLength ({count_code} * {size})"
+        elif prop.type_name in STRING_TYPES:
+            expected = Expr("call", children=(Expr("name", f"new{prop.type_name}"),))
+            if prop.initializer != expected:
+                raise prop.line.error(f"expected new{prop.type_name}()")
+            value = f"Strings.newStringTokenOfLength {STRING_TYPES[prop.type_name]}"
         elif prop.type_name in models:
             expected = Expr("call", children=(Expr("name", f"new{prop.type_name}"),))
             if prop.initializer != expected:
@@ -313,18 +318,20 @@ def object_source(spec, models, points, processes=(), shared=None, atomic_types=
 
 
 def process_source(spec, shared, models, entry_point):
-    for prop in spec.props:
-        if prop.type_name not in VALUES or prop.type_name == "Unit":
+    props = spec.props
+    types = {prop.name: normalize_type(prop.type_name) for prop in props}
+    for prop in props:
+        if prop.type_name == "Unit" or types[prop.name] not in VALUES:
             raise prop.line.error("process locals must be primitive values")
-    members = [f"{prop.name} :: {haskell_type(prop.type_name, prop.line)}" for prop in spec.props]
+    members = [f"{prop.name} :: {haskell_type(types[prop.name], prop.line)}" for prop in props]
     local = record("Local", members) if members else "data Local = Local"
-    initializers, assignments = initialized_props(spec.props, models)
+    initializers, assignments = initialized_props(props, models)
     initial_local = f"Local {{{', '.join(assignments)}}}" if assignments else "Local"
-    bindings = ", ".join(f'({json.dumps("current." + prop.name)}, {VALUES[prop.type_name][0]} initial_{prop.name})'
-                         for prop in spec.props)
+    bindings = ", ".join(f'({json.dumps("current." + prop.name)}, {VALUES[types[prop.name]][0]} initial_{prop.name})'
+                         for prop in props)
     completed_fields = ", ".join(
-        f"{prop.name} = maybe proc.locals.{prop.name} VM.{VALUES[prop.type_name][1]} "
-        f"(VM.completedLocal {json.dumps('current.' + prop.name)} final)" for prop in spec.props)
+        f"{prop.name} = maybe proc.locals.{prop.name} VM.{VALUES[types[prop.name]][1]} "
+        f"(VM.completedLocal {json.dumps('current.' + prop.name)} final)" for prop in props)
     completed_locals = f", locals = Local {{{completed_fields}}}" if completed_fields else ""
     return f"""{{-# LANGUAGE DataKinds #-}}
 {{-# LANGUAGE FlexibleInstances #-}}
@@ -667,7 +674,7 @@ setShared object global = global {{{shared.name} = object}}"""
 def validate_process_locals(processes, path):
     for spec in processes:
         for prop in spec.props:
-            if prop.type_name not in VALUES or prop.type_name == "Unit":
+            if prop.type_name == "Unit" or normalize_type(prop.type_name) not in VALUES:
                 raise prop.line.error("process locals must be primitive values")
     if len(processes) < 2:
         return
@@ -869,7 +876,7 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
          if re.fullmatch(r"IF\s+(.+):", line.text)), 1)}
     outputs = {}
     entry_points = {}
-    current_locals = ({prop.name: prop.type_name for prop in processes[0].props}
+    current_locals = ({prop.name: normalize_type(prop.type_name) for prop in processes[0].props}
                       if processes else {})
     for name, spec in models.items():
         if spec.entry is None and name not in string_types:
