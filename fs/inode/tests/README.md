@@ -11,3 +11,9 @@ Run these tests explicitly with:
 ```text
 make spec-test OBJ=fs/inode
 ```
+
+`write_without_lock.spec` refutes through the torn-write assertion inside
+`Inode.write`. `read_without_lock.spec` is temporarily disabled: it relied on
+the `ensures(is_held)` ownership check, which was removed when `AtomicBool`
+was reduced to `swap`/`store` and lock ownership moved out of the primitive.
+Re-enable it once an owner field is reintroduced at the `SpinLock` layer.

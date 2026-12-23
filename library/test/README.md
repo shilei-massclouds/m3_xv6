@@ -91,14 +91,6 @@ returns the updated flag. Both preserve `atomicBoolID`. The generated
 interpreter commits each operation as one shared access. `asPredicate` converts
 a Boolean value to a condition for symbolic branching.
 
-`swapUntil flag value expected current` returns the updated flag and an Await
-effect comparing its previous value with `expected`. The interpreter advances
-on success, or parks that process at the same pc in BusyCheck on failure.
-`storeNotify flag value` returns the updated flag and a NotifyAll effect,
-which wakes every BusyCheck process globally. `Verification.Control` supplies
-the opaque `current` capability and effect constructors. The spec spellings
-are `swap_until(value, expected, current)` and `store_notify(value)`.
-
 `newStringToken` creates a fresh, fixed but unknown string, possibly empty.
 `(++)` concatenates its source fragments, `stringLength` returns an `IntToken`,
 and `slice start end token` uses half-open bounds. Bounds are clipped to the

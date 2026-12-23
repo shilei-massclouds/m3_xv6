@@ -129,8 +129,7 @@ atomic:
 declaration, not a proof or a lock. Primitive types use the wildcard form.
 Primitive token expressions already execute as indivisible value operations.
 `AtomicBool.*` documents the built-in scheduling granularity:
-each swap, store or store-and-notify is one step, and each `swap_until` attempt
-is one step; the wait and later retries are not part of that step.
+each `swap` and `store` is one scheduling point.
 A call to a registered composite method is one scheduling point at its call
 site: the verifier still explores its symbolic branches and checks assertions,
 but does not schedule another thread until it returns. Its internal instructions still count
@@ -156,40 +155,34 @@ symbolic state explicitly instead of using a mutable Haskell reference.
 
 ```text
 acquire():
-    self.flag.swap_until(True, False, current)
+    LABEL: L_Again
+    let old = self.flag.swap(True)
+    IF old == True:
+        SUSPEND BusyCheck, L_Again
 
 release():
-    let is_held = self.flag.is_held(current)
-    ensures(is_held)
-    self.flag.store_notify(False, current)
+    self.flag.store(False)
+    RESUME BusyCheck
 ```
 
-`swap_until(value, expected_old, current)` performs one atomic swap. If its old
-value equals `expected_old`, the current process advances normally. Otherwise
-it stays at that instruction with its call frames and locals intact, and enters
-BusyCheck. This attempt consumes one instruction. BusyCheck processes do not
-participate in scheduling or spend instructions while waiting.
+`LABEL:` names a position inside a method; `SUSPEND BusyCheck, label` parks the
+executing process (sets it to BusyCheck) and, once woken, resumes it at that
+label. `RESUME BusyCheck` wakes every unfinished BusyCheck process. A held flag
+therefore makes `swap(True)` return `True` and the `IF` parks the process; a
+free flag returns `False` and the acquire completes.
 
-`store_notify(value, current)` commits the store and changes every unfinished
-BusyCheck process to Running in the same transition. `AtomicBool` records the
-current Proc ID only when `swap_until` succeeds, clears it on a matching
-`store_notify`, and exposes it through `is_held(current)`. The generated
-`SpinLock.release` assertion therefore checks ownership before releasing.
-Notification is global, including waiters on unrelated AtomicBool objects;
-there are no versions, watched targets or waiting collections. Woken processes
-keep their pcs and must actually retry the swap before proceeding. A failed
-retry returns to BusyCheck without issuing another notification. Ordinary
-`store` and `swap` do not wake processes. Finished processes remain finished.
+`SUSPEND` parks the process without falling through, and `RESUME` commits a
+global notification. Notification is global, including waiters on unrelated
+AtomicBool objects; there are no versions, watched targets or waiting
+collections. Woken processes keep their pcs and must actually retry the swap
+before proceeding. A failed retry returns to BusyCheck without issuing another
+notification. Ordinary `store` and `swap` do not wake processes. Finished
+processes remain finished.
 
 `current` is reserved and cannot be shadowed by a parameter/local or stored as
 a spec value. With a field, `current.field` reads or writes the executing
 process's private `locals:` field; this is a pure local access and does not
-create a scheduling point. As a bare value, `current` is the execution-context
-capability supplied by the interpreter inside nested calls and passed to
-`swap_until`, `store_notify` or `is_held`. Atomic primitives return state and
-control effects to the interpreter, which commits them to the executing
-process. A symbolic comparison of the old value and expected value explores
-both feasible outcomes.
+create a scheduling point.
 
 A lock does not combine its critical section into one instruction. The
 scheduler still explores individual accesses inside it, including another
@@ -255,9 +248,9 @@ limit to reproduce the same exploration boundary. Legacy inline
 The executable accepts `--replay-file FILE` or `--replay 'DECISION ...'`.
 
 `P1B2` selects the false arm of decision point 1 (B1 is true).
-`Proc0:spinlock.spec:6:swap_until` selects one shared attempt, including a
-retry after notification. Its following branch token selects success (B1) or
-BusyCheck (B2). Skipped waiting processes add no replay decisions. The translator emits one set of modules,
+`Proc0:spinlock.spec:7:swap` selects one shared swap attempt; the `IF` that
+follows it parks the process (BusyCheck) or continues. Skipped waiting processes
+add no replay decisions. The translator emits one set of modules,
 not a module per path.
 
 ## Tests and current subset

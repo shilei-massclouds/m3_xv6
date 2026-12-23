@@ -4,9 +4,6 @@ props:
     lock: SpinLock = newSpinLock()
 
 write(bytes: String, offset: Int) -> Int:
-    let is_held = self.lock.is_held()
-    ensures(is_held)
-
     IF bytes.len == 0:
         RETURN 0
 
@@ -34,7 +31,5 @@ size() -> Int:
     RETURN self.content.len
 
 read(offset: Int, size: Int) -> String:
-    let is_held = self.lock.is_held()
-    ensures(is_held)
     let ret = self.content[offset: (offset + size)]
     RETURN ret

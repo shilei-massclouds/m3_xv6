@@ -3,13 +3,11 @@ props:
     flag: AtomicBool = newAtomicBool()
 
 acquire():
-    self.flag.swap_until(True, False, current)
+    LABEL: L_Again
+    let old = self.flag.swap(True)
+    IF old == True:
+        SUSPEND BusyCheck, L_Again
 
 release():
-    let is_held = self.flag.is_held(current)
-    ensures(is_held)
-    self.flag.store_notify(False, current)
-
-is_held() -> Bool:
-    let held = self.flag.is_held(current)
-    RETURN held
+    self.flag.store(False)
+    RESUME BusyCheck

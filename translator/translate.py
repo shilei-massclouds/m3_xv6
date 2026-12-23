@@ -765,7 +765,7 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
     main, shared, processes = main_source(entry, globals_, scenarios, models, template, source_dir)
     points = {line: number for number, line in enumerate(
         (line for spec in models.values() for method in [*spec.methods, *([spec.entry] if spec.entry else [])] for line in method.body
-         if re.fullmatch(r"IF\s+(.+):", line.text) or re.search(r"\.swap_until\s*\(", line.text)), 1)}
+         if re.fullmatch(r"IF\s+(.+):", line.text)), 1)}
     outputs = {}
     entry_points = {}
     current_locals = ({prop.name: prop.type_name for prop in processes[0].props}

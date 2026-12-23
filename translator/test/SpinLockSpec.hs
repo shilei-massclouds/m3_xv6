@@ -46,7 +46,6 @@ accessAt file operation = case
     [position | (position, instruction) <- zip [0..] Counter.program,
         label <- case instruction of
             VM.Shared name _ -> [name]
-            VM.SharedControl name _ _ -> [name]
             _ -> [],
         (file ++ ":") `isPrefixOf` label, (":" ++ operation) `isSuffixOf` label] of
     [position] -> position
@@ -73,40 +72,51 @@ oneAccess slot global = do
         [access] -> Generated.commit access ready
         _ -> error "Expected exactly one Running process access"
 
+-- Drive a process from a held swap through its branch until it parks (BusyCheck).
+park :: Generated.ProcSlot -> Generated.Global -> Paths Generated.Global
+park slot global = do
+    swapped <- oneAccess slot global
+    (parked, remaining) <- Generated.prepare 48 slot swapped
+    case remaining of
+        [] -> pure parked
+        _ -> error "Expected the process to park after a held swap"
+
 broadcastChecks :: Proof ()
 broadcastChecks = do
     initial <- lockedGlobal
-    let acquirePC = accessAt "spinlock.spec" "swap_until"
-        otherPC = accessAt "counter.spec" "swap_until"
-        notifyPC = accessAt "spinlock.spec" "store_notify"
+    let acquirePC = accessAt "spinlock.spec" "swap"
+        otherPC = accessAt "counter.spec" "swap"
+        releasePC = accessAt "spinlock.spec" "store"
         prepared = at Generated.Worker0 acquirePC
-            (at Generated.Worker1 otherPC (at Generated.Worker2 notifyPC initial))
+            (at Generated.Worker1 otherPC (at Generated.Worker2 releasePC initial))
     forPaths (do
-        first <- oneAccess Generated.Worker0 prepared
-        waiting <- oneAccess Generated.Worker1 first
-        (skipped, pending) <- Generated.prepare 1 Generated.Worker0 waiting
-        if null pending && VM.instructionsRun skipped.worker0.machine Prelude.== 1
+        first <- park Generated.Worker0 prepared
+        second <- park Generated.Worker1 first
+        if VM.runState second.worker0.machine Prelude.== VM.BusyCheck
+            && VM.runState second.worker1.machine Prelude.== VM.BusyCheck
+            then pure () else error "A held swap must park the process as BusyCheck"
+        (skipped, pending) <- Generated.prepare 1 Generated.Worker0 second
+        if null pending
+            && VM.instructionsRun skipped.worker0.machine Prelude.== VM.instructionsRun second.worker0.machine
             && VM.runState skipped.worker0.machine Prelude.== VM.BusyCheck
             then pure () else error "A BusyCheck process must be skipped without spending steps"
-        notified <- oneAccess Generated.Worker2 skipped
+        stored <- oneAccess Generated.Worker2 skipped
+        notified <- oneAccess Generated.Worker2 stored
         if VM.runState notified.worker0.machine Prelude.== VM.Running
             && VM.runState notified.worker1.machine Prelude.== VM.Running
             && VM.cursor notified.worker0.machine Prelude.== VM.At acquirePC
             && VM.cursor notified.worker1.machine Prelude.== VM.At otherPC
-            && VM.cursor notified.worker2.machine Prelude.== VM.At (notifyPC + 1)
-            then pure () else error "store_notify must wake every waiter, preserving their pcs"
-        unrelated <- oneAccess Generated.Worker1 notified
-        if VM.runState unrelated.worker1.machine Prelude.== VM.BusyCheck
-            && VM.instructionsRun unrelated.worker1.machine Prelude.== 2
+            then pure () else error "Resume must wake every waiter, preserving their pcs"
+        reparked <- park Generated.Worker1 notified
+        if VM.runState reparked.worker1.machine Prelude.== VM.BusyCheck
             then pure () else error "An unrelated waiter must recheck and may wait again"
-        resumed <- oneAccess Generated.Worker0 unrelated
-        if VM.runState resumed.worker0.machine Prelude.== VM.Running
-            && VM.cursor resumed.worker0.machine Prelude.== VM.At (acquirePC + 1)
-            && VM.instructionsRun resumed.worker0.machine Prelude.== 2
-            then pure resumed else error "The released lock should be acquired only by the retry") $ \updated -> do
-                let (_, previous) = Atomic.swap updated.counter.lock.flag (Atomic.boolean False)
-                ensure (previous == Atomic.boolean True)
-                ensure (atomicBoolID updated.counter.lock.flag == atomicBoolID initial.counter.lock.flag)
+        acquired <- oneAccess Generated.Worker0 reparked
+        if VM.runState acquired.worker0.machine Prelude.== VM.Running
+            then pure () else error "The released lock should be acquired by the retry"
+        pure acquired) $ \updated -> do
+            let (_, previous) = Atomic.swap updated.counter.lock.flag (Atomic.boolean False)
+            ensure (previous == Atomic.boolean True)
+            ensure (atomicBoolID updated.counter.lock.flag == atomicBoolID initial.counter.lock.flag)
     -- Broadcast does not restart an already finished process.
     let finished = (VM.start 0 []) {VM.cursor = VM.Done, VM.frames = [], VM.result = Just VM.VUnit}
         proc = initial.worker1
@@ -120,8 +130,8 @@ stalledChecks :: IO ()
 stalledChecks = do
     let waiters = do
             initial <- onPath lockedGlobal
-            let prepared = at Generated.Worker0 (accessAt "spinlock.spec" "swap_until")
-                    (at Generated.Worker1 (accessAt "counter.spec" "swap_until") initial)
+            let prepared = at Generated.Worker0 (accessAt "spinlock.spec" "swap")
+                    (at Generated.Worker1 (accessAt "counter.spec" "swap") initial)
             _ <- Generated.schedule [Generated.Worker0, Generated.Worker1] prepared
             error "Postconditions must not run when every unfinished process is BusyCheck"
     (setup, stalled) <- checkTraces Nothing waiters
@@ -136,9 +146,9 @@ stalledChecks = do
         then pure () else fail (show replayed)
     (_, plainStore) <- checkTraces Nothing $ do
         initial <- onPath lockedGlobal
-        let prepared = at Generated.Worker0 (accessAt "spinlock.spec" "swap_until")
+        let prepared = at Generated.Worker0 (accessAt "spinlock.spec" "swap")
                 (at Generated.Worker2 (accessAt "counter.spec" "store") initial)
-        waiting <- oneAccess Generated.Worker0 prepared
+        waiting <- park Generated.Worker0 prepared
         stored <- oneAccess Generated.Worker2 waiting
         if VM.runState stored.worker0.machine Prelude.== VM.BusyCheck
             then pure () else error "Ordinary store must not notify waiters"

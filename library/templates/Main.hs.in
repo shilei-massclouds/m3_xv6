@@ -22,7 +22,6 @@ import Text.Read (readMaybe)
 import Text.Printf (printf)
 import GHC.Clock (getMonotonicTimeNSec)
 import Verification.Paths (Paths, checkTraces, chooseStep, ${guard_import}onPath, stopAtLimit, stopWaiting, traceTasks)
-import qualified Verification.Control as Control
 import qualified Verification.Steps as VM
 
 ${global_record}
@@ -35,7 +34,7 @@ ${initializers}
 
 ${scheduler_declarations}
 
-data Pending = Pending ProcSlot String (Control.Current -> ${shared_type} -> Paths (${shared_type}, VM.Machine, VM.Notification))
+data Pending = Pending ProcSlot String (${shared_type} -> Paths (${shared_type}, VM.Machine, VM.Notification))
 
 executedSteps :: ${scheduler_state} -> Int
 executedSteps global = sum [VM.schedulerSteps (getProc slot global).machine | slot <- schedulerSlots global]
@@ -46,7 +45,7 @@ prepare maxSteps slot global = do
         otherSteps = executedSteps global - VM.schedulerSteps current.machine
     progress <- VM.advance maxSteps otherSteps current.steps current.machine
     case progress of
-        VM.Blocked _ -> pure (global, [])
+        VM.Blocked nextMachine -> pure (setProc slot (current {machine = nextMachine}) global, [])
         VM.Completed nextMachine -> pure (setProc slot (${complete_proc} current nextMachine) global, [])
         VM.Suspended label nextMachine access ->
             pure (setProc slot (current {machine = nextMachine}) global, [Pending slot label access])
@@ -61,7 +60,7 @@ wakeBusy global = foldr wakeProc global (schedulerSlots global)
 commit :: Pending -> ${scheduler_state} -> Paths ${scheduler_state}
 commit (Pending slot _ access) global = do
     let proc = getProc slot global
-    (updated, nextMachine, notification) <- access (Control.withCurrent proc.id) (getShared global)
+    (updated, nextMachine, notification) <- access (getShared global)
     let afterAccess = setProc slot (proc {machine = nextMachine}) (setShared updated global)
     pure (if notification Prelude.== VM.Broadcast then wakeBusy afterAccess else afterAccess)
 

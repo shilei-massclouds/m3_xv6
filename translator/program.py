@@ -68,6 +68,7 @@ class Compiler:
         self.entry_points = {}
         self.atomic_types = atomic_types or {}
         self.code, self.labels, self.methods, self.receivers = [], {}, {}, {}
+        self.named_labels = {}
         self.next_label = 0
         self.collect(root, ())
 
@@ -104,6 +105,7 @@ class Compiler:
         for process in self.processes:
             self.entry_points[process.name] = len(self.code)
             env = {f"current.{prop.name}": (prop.type_name, f"current.{prop.name}") for prop in process.props}
+            self.named_labels = {}
             if self.block(self.parse_body(process.entry), env, None, "Unit"):
                 self.emit("Return (\\_ -> VUnit)")
         for (path, _), (method, label) in self.methods.items():
@@ -112,6 +114,7 @@ class Compiler:
                 self.emit('Local (\\_ -> error "global access requires the verification root")')
                 continue
             env = {name: (kind, f"arg_{name}") for name, kind in method.params}
+            self.named_labels = {}
             if self.block(self.parse_body(method.section), env, path, method.result):
                 if method.result != "Unit":
                     raise method.section.header.error("every method path must RETURN a value")
@@ -172,7 +175,7 @@ class Compiler:
             return "Int", value
         if kind == "name":
             if value == "current":
-                raise line.error("current is only valid as a process local field or as the last argument to swap_until/store_notify/is_held")
+                raise line.error("current is only valid as a process local field (current.<field>)")
             if value in {"True", "False"}:
                 return "Bool", f"(Atomic.boolean {value})"
             if value in env:
@@ -256,12 +259,8 @@ class Compiler:
             self.emit(f"Local (\\frame -> {binding})")
         return token
 
-    def shared(self, line, operation, body, controlled=False):
-        instruction = "SharedControl" if controlled else "Shared"
-        point = f" {self.points.get(line, 0)}" if controlled else ""
-        unquoted = re.sub(r'"(?:\\.|[^"\\])*"', '""', body)
-        context = "current" if re.search(r"\bcurrent\b", unquoted) else "_"
-        self.emit(f"{instruction} {quoted(f'{line.path.name}:{line.number}:{operation}')}{point} (\\{context} shared frame -> {body})")
+    def shared(self, line, operation, body):
+        self.emit(f"Shared {quoted(f'{line.path.name}:{line.number}:{operation}')} (\\shared frame -> {body})")
 
     def call(self, expr, env, receiver, line, destination=None):
         if expr.kind != "call":
@@ -274,19 +273,13 @@ class Compiler:
             raise line.error("expected a method call with an explicit receiver, "
                              "such as self.method(...) or global.object.method(...)")
         if target and target not in self.receivers and self.field_type(target, line) == "AtomicBool":
-            expected_count = {"swap": 1, "store": 1, "swap_until": 3,
-                              "store_notify": 2, "is_held": 1}.get(name)
+            expected_count = {"swap": 1, "store": 1}.get(name)
             if expected_count is None or len(args) != expected_count:
-                raise line.error("expected swap(Bool), store(Bool), swap_until(Bool, Bool, current), "
-                                 "store_notify(Bool, current), or is_held(current)")
-            if name in {"swap_until", "store_notify", "is_held"}:
-                if args[-1] != Expr("name", "current"):
-                    raise line.error(f"{name} requires current as its last argument")
-                args = args[:-1]
+                raise line.error("expected swap(Bool) or store(Bool)")
             values = [self.expression(arg, env, receiver, line)[:2] for arg in args]
             if any(token != "Bool" for token, _ in values):
                 raise line.error("AtomicBool value arguments must be Bool")
-            token = "Bool" if name in {"swap", "is_held"} else "Unit"
+            token = "Bool" if name == "swap" else "Unit"
             if destination and token == "Unit":
                 raise line.error(f"{name} does not return a value")
             flag = self.access(target)
@@ -295,18 +288,10 @@ class Compiler:
                 updated = self.update(target, "updatedFlag")
                 frame = f"bind {quoted(destination)} (VBool previous) frame" if destination else "frame"
                 body = f"let (updatedFlag, previous) = Atomic.swap {flag} {code} in ({updated}, {frame})"
-            elif name == "store":
-                code = values[0][1]
-                body = f"({self.update(target, f'(Atomic.store {flag} {code})')}, frame)"
-            elif name == "is_held":
-                frame = f"bind {quoted(destination)} (VBool held) frame" if destination else "frame"
-                body = f"let held = Atomic.isHeld {flag} current in (shared, {frame})"
             else:
                 code = values[0][1]
-                call = (f"Atomic.swapUntil {flag} {code} {values[1][1]} current" if name == "swap_until"
-                        else f"Atomic.storeNotify {flag} {code} current")
-                body = f"let (updatedFlag, effect) = {call} in ({self.update(target, 'updatedFlag')}, frame, effect)"
-            self.shared(line, name, body, controlled=name in {"swap_until", "store_notify"})
+                body = f"({self.update(target, f'(Atomic.store {flag} {code})')}, frame)"
+            self.shared(line, name, body)
             return token
         values = [self.expression(arg, env, receiver, line)[:2] for arg in args]
         if (target, name) not in self.methods:
@@ -365,6 +350,26 @@ class Compiler:
                     raise line.error("ensures requires a Bool condition")
                 source = quoted(f"{line.path.name}:{line.number}")
                 self.emit(f"Assert {source} ({local_function('Atomic.asPredicate ' + code)})")
+            elif line.text.startswith("LABEL:"):
+                name = line.text[len("LABEL:"):].strip()
+                if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name):
+                    raise line.error("invalid label name")
+                if name in self.named_labels:
+                    raise line.error(f"duplicate label: {name}")
+                placeholder = self.label()
+                self.named_labels[name] = placeholder
+                self.mark(placeholder)
+            elif line.text == "RESUME BusyCheck":
+                self.emit(f"Resume {quoted(f'{line.path.name}:{line.number}:resume')}")
+            elif line.text.startswith("SUSPEND"):
+                match = re.fullmatch(r"SUSPEND\s+BusyCheck\s*,\s*([A-Za-z][A-Za-z0-9_]*)", line.text)
+                if not match:
+                    raise line.error("expected SUSPEND BusyCheck, label")
+                placeholder = self.named_labels.get(match.group(1))
+                if placeholder is None:
+                    raise line.error(f"unknown label: {match.group(1)}")
+                self.emit(f"Suspend {placeholder}")
+                falls = False
             else:
                 match = re.fullmatch(r"let\s+([a-z][A-Za-z0-9_]*)\s*=\s*(.+)", line.text)
                 assignment = re.fullmatch(r"((?:self|current|global)(?:\.[a-z][A-Za-z0-9_]*)+)\s*=\s*(.+)", line.text)

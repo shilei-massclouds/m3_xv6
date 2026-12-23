@@ -23,7 +23,10 @@ spin():
     self.spin()
 
 wait_other():
-    self.other.swap_until(True, False, current)
+    LABEL: L_Again
+    let old = self.other.swap(True)
+    IF old == True:
+        SUSPEND BusyCheck, L_Again
 
 store_plain():
     self.lock.flag.store(False)
