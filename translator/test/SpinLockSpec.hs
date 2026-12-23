@@ -45,7 +45,7 @@ accessAt :: String -> String -> Int
 accessAt file operation = case
     [position | (position, instruction) <- zip [0..] Counter.program,
         label <- case instruction of
-            VM.Shared name _ -> [name]
+            VM.Shared name _ _ -> [name]
             _ -> [],
         (file ++ ":") `isPrefixOf` label, (":" ++ operation) `isSuffixOf` label] of
     [position] -> position
@@ -100,8 +100,7 @@ broadcastChecks = do
             && VM.instructionsRun skipped.worker0.machine Prelude.== VM.instructionsRun second.worker0.machine
             && VM.runState skipped.worker0.machine Prelude.== VM.BusyCheck
             then pure () else error "A BusyCheck process must be skipped without spending steps"
-        stored <- oneAccess Generated.Worker2 skipped
-        notified <- oneAccess Generated.Worker2 stored
+        notified <- oneAccess Generated.Worker2 skipped
         if VM.runState notified.worker0.machine Prelude.== VM.Running
             && VM.runState notified.worker1.machine Prelude.== VM.Running
             && VM.cursor notified.worker0.machine Prelude.== VM.At acquirePC

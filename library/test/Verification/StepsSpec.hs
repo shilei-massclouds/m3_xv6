@@ -21,9 +21,9 @@ program :: [Step [String]]
 program =
     [ Local (bind "outer" (VInt 7))
     , Call 4 [] (Just "answer")
-    , Shared "outer" (\events frame -> (events ++ ["outer"], frame))
+    , Shared "outer" Quiet (\events frame -> (events ++ ["outer"], frame))
     , Return (\frame -> VInt (asInt (get "outer" frame) + asInt (get "answer" frame)))
-    , Shared "attempt" (\events frame ->
+    , Shared "attempt" Quiet (\events frame ->
         (events ++ ["attempt"], bind "again" (VBool (boolean (null events))) frame))
     , Branch 1 (asPredicate . asBool . get "again") 6 7
     , Return (const (VInt 2))
@@ -35,7 +35,7 @@ program =
 acquireProgram :: [Step AtomicBool]
 acquireProgram =
     [ Local (bind "saved" (VInt 7))
-    , Shared "swap" (\flag frame ->
+    , Shared "swap" Quiet (\flag frame ->
         let (updated, previous) = Atomic.swap flag (boolean True)
         in (updated, bind "old" (VBool previous) frame))
     , Branch 1 (asPredicate . asBool . get "old") 3 4

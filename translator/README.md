@@ -165,14 +165,19 @@ release():
     RESUME BusyCheck
 ```
 
-`LABEL:` names a position inside a method; `SUSPEND BusyCheck, label` parks the
-executing process (sets it to BusyCheck) and, once woken, resumes it at that
-label. `RESUME BusyCheck` wakes every unfinished BusyCheck process. A held flag
-therefore makes `swap(True)` return `True` and the `IF` parks the process; a
-free flag returns `False` and the acquire completes.
+`LABEL:`, `SUSPEND BusyCheck, label` and `RESUME BusyCheck` are the spec's
+directives to the verifier, not concurrent operations: they are atomic and
+introduce no scheduling point of their own, and no slot separates a directive
+from the statement before it.
 
-`SUSPEND` parks the process without falling through, and `RESUME` commits a
-global notification. Notification is global, including waiters on unrelated
+`LABEL:` names a position inside a method. `SUSPEND BusyCheck, label` parks the
+executing process (sets it to BusyCheck) and, once woken, resumes it at that
+label. `RESUME BusyCheck` folds a global wake into the preceding statement, so
+`store(False)` followed by `RESUME` is one atomic "store and wake" step. A held
+flag therefore makes `swap(True)` return `True` and the `IF` parks the process;
+a free flag returns `False` and the acquire completes.
+
+Notification is global, including waiters on unrelated
 AtomicBool objects; there are no versions, watched targets or waiting
 collections. Woken processes keep their pcs and must actually retry the swap
 before proceeding. A failed retry returns to BusyCheck without issuing another

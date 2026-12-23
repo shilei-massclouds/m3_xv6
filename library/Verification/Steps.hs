@@ -37,8 +37,7 @@ data Machine = Machine
 -- A program is immutable. Each process owns its pc, frames and execution counters.
 data Step shared
     = Local (Frame -> Frame)
-    | Shared String (shared -> Frame -> (shared, Frame))
-    | Resume String
+    | Shared String Notification (shared -> Frame -> (shared, Frame))
     | Suspend Int
     | Branch Int (Frame -> Predicate) Int Int
     | Assert String (Frame -> Predicate)
@@ -140,11 +139,9 @@ advance limit otherSteps program machine = case cursor machine of
         })
     execute pc frame callers = case instruction pc of
         Local update -> continue (tick (pc + 1) (update frame : callers))
-        Shared label access -> pure $ Suspended label machine $ \shared ->
+        Shared label notification access -> pure $ Suspended label machine $ \shared ->
             let (updated, nextFrame) = access shared frame
-            in pure (updated, tick (pc + 1) (nextFrame : callers), Quiet)
-        Resume label -> pure $ Suspended label machine $ \shared ->
-            pure (shared, tick (pc + 1) (frame : callers), Broadcast)
+            in pure (updated, tick (pc + 1) (nextFrame : callers), notification)
         Suspend target -> continue ((tick target (frame : callers)) {runState = BusyCheck})
         Branch point condition yes no ->
             branch point (condition frame)

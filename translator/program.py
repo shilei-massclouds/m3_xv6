@@ -69,6 +69,7 @@ class Compiler:
         self.atomic_types = atomic_types or {}
         self.code, self.labels, self.methods, self.receivers = [], {}, {}, {}
         self.named_labels = {}
+        self.last_shared = None
         self.next_label = 0
         self.collect(root, ())
 
@@ -260,7 +261,9 @@ class Compiler:
         return token
 
     def shared(self, line, operation, body):
-        self.emit(f"Shared {quoted(f'{line.path.name}:{line.number}:{operation}')} (\\shared frame -> {body})")
+        label = quoted(f'{line.path.name}:{line.number}:{operation}')
+        self.last_shared = len(self.code)
+        self.emit(f"Shared {label} Quiet (\\shared frame -> {body})")
 
     def call(self, expr, env, receiver, line, destination=None):
         if expr.kind != "call":
@@ -360,7 +363,9 @@ class Compiler:
                 self.named_labels[name] = placeholder
                 self.mark(placeholder)
             elif line.text == "RESUME BusyCheck":
-                self.emit(f"Resume {quoted(f'{line.path.name}:{line.number}:resume')}")
+                if self.last_shared is None:
+                    raise line.error("RESUME must follow a shared statement")
+                self.code[self.last_shared] = self.code[self.last_shared].replace(" Quiet ", " Broadcast ", 1)
             elif line.text.startswith("SUSPEND"):
                 match = re.fullmatch(r"SUSPEND\s+BusyCheck\s*,\s*([A-Za-z][A-Za-z0-9_]*)", line.text)
                 if not match:
