@@ -1,2 +1,1 @@
-props:
-    bytes: String = newStringOfLength(512)
+alias Sector = String(512)

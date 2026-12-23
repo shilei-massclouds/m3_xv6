@@ -73,10 +73,10 @@ def sections(path):
         if pending is not None:
             line = Line(path, pending.number, f"{pending.text} {text}", pending.indent)
         elif not indent:
-            if not text.endswith(":"):
-                raise line.error("expected a section or function header")
-            result.append(Section(line, []))
-            continue
+            if text.endswith(":") or re.match(r"alias\s+", text):
+                result.append(Section(line, []))
+                continue
+            raise line.error("expected a section or function header")
         elif not result:
             raise line.error("expected a section before this statement")
 

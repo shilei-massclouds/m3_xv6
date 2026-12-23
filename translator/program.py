@@ -111,13 +111,8 @@ class Compiler:
         self.collect(root, ())
 
     def element_size(self, model):
-        if not model or len(model.props) != 1 or model.props[0].type_name != "String":
-            return None
-        initializer = model.props[0].initializer
-        if initializer.kind == "call" and initializer.children[0] == Expr("name", "newStringOfLength"):
-            args = initializer.children[1:]
-            if len(args) == 1 and args[0].kind == "integer":
-                return int(args[0].value)
+        if model is not None and getattr(model, "alias_size", None) is not None:
+            return model.alias_size
         return None
 
     def collect(self, model, path):

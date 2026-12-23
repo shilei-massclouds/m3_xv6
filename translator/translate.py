@@ -43,6 +43,7 @@ class Model:
     props: list[Field]
     methods: list[Section]
     entry: Section | None
+    alias_size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -99,9 +100,27 @@ def array_count(initializer, line):
     raise line.error("expected newSectors(N) with a positive literal count or self.<field>")
 
 
+def alias_size(section, name):
+    match = re.fullmatch(rf"alias\s+({IDENTIFIER})\s*=\s*String\s*\(\s*([0-9]+)\s*\)", section.header.text)
+    if not match:
+        raise section.header.error("expected alias Name = String(N) with a positive literal length")
+    declared, size = match.groups()
+    if declared.casefold() != name.casefold():
+        raise section.header.error(f"alias name {declared} does not match the file name {name}")
+    if int(size) <= 0:
+        raise section.header.error("alias length must be positive")
+    return int(size)
+
+
 def model(path, name):
     blocks = sections(path)
-    if not blocks or blocks[0].header.text not in {"props:", "locals:"}:
+    if not blocks:
+        raise SpecError(f"{path}: expected a props, locals, or alias section")
+    if blocks[0].header.text.startswith("alias "):
+        if len(blocks) != 1:
+            raise blocks[1].header.error("an alias declaration must stand alone")
+        return Model(name, [], [], None, alias_size=alias_size(blocks[0], name))
+    if blocks[0].header.text not in {"props:", "locals:"}:
         raise SpecError(f"{path}: expected a props or locals section")
     declaration = blocks[0].header.text
     props = fields(blocks[0])
@@ -186,13 +205,8 @@ def record(name, members):
 
 
 def element_size(model):
-    if not model or len(model.props) != 1 or model.props[0].type_name != "String":
-        return None
-    initializer = model.props[0].initializer
-    if initializer.kind == "call" and initializer.children[0] == Expr("name", "newStringOfLength"):
-        args = initializer.children[1:]
-        if len(args) == 1 and args[0].kind == "integer":
-            return int(args[0].value)
+    if model is not None and model.alias_size is not None:
+        return model.alias_size
     return None
 
 
