@@ -1,5 +1,5 @@
 locals:
-    sector_no: Int = newIntInRange(0, 8)
+    sector_no: Int = newInt()
     bytes: String = newStringOfLength(512)
 
 entry():
