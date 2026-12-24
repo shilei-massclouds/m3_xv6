@@ -1,4 +1,4 @@
-import "block.spec"
+import "../../drivers/block/block.spec"
 
 props:
     valid: Bool = False

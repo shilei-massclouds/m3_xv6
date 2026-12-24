@@ -1,37 +1,44 @@
 import "../../drivers/block/disk.spec"
-import "../buffer/buffer.spec"
+import "buffer.spec"
 
 props:
-    buffer: Buffer = newBuffer()
+    buffers: [Buffer] = newList(16, newBuffer())
     disk: Disk = newDisk()
     lock: SpinLock = newSpinLock()
 
-bread(blockno: Int) -> (Int, Block):
-    let hit = self.bget(blockno)
-    IF hit == False:
-        let (ret, block) = self.disk.rw(blockno, False)
-        IF ret /= 0:
-            RETURN (ret, newBlock())
-        self.buffer.bytes = block
-        self.buffer.valid = True
-        RETURN (0, block)
-    ELSE:
-        let data = self.buffer.bytes
-        RETURN (0, data)
+refs:
+    # Choice1:
+    BufferRef: ListItemRef<Buffer, self.buffers, Int>
+    # Choice2:
+    BufferRef: Ref<Buffer>
 
-bget(blockno: Int) -> Bool:
+bread(blockno: Int) -> BufferRef:
+    let ref = self.bget(blockno)
+    let valid = ref.valid
+    IF valid == False:
+        let (ret, block) = self.disk.rw(blockno, False)
+        IF ret == 0:
+            ref.bytes = block
+            ref.valid = True
+
+    RETURN ref
+
+bget(blockno: Int) -> BufferRef:
     self.lock.acquire()
 
-    let valid = self.buffer.valid
-    let cached = self.buffer.blockno
-    IF valid == True && cached == blockno:
-        let refcnt = self.buffer.refcnt
-        self.buffer.refcnt = refcnt + 1
+    let maybe_ref = self.buffers.find(\b -> b.blockno == blockno)
+    IF Just(ref) == maybe_ref:
+        let refcnt = ref.refcnt
+        ref.refcnt = refcnt + 1
         self.lock.release()
-        RETURN True
+        RETURN ref
 
-    self.buffer.blockno = blockno
-    self.buffer.refcnt = 1
-    self.buffer.valid = False
-    self.lock.release()
-    RETURN False
+    let empty_ref = self.buffers.find(\b -> b.refcnt == 0)
+    IF Just(ref) == empty_ref:
+        self.buffer.blockno = blockno
+        self.buffer.refcnt = 1
+        self.buffer.valid = False
+        self.lock.release()
+        RETURN ref
+
+    ensures(False)
