@@ -130,14 +130,18 @@ class Compiler:
                 if size is None:
                     raise prop.line.error(f"array element {prop.type_name} must be one fixed-length string")
                 self.array_sizes[(*path, prop.name)] = size
+            elif prop.type_name in STRING_TYPES:
+                pass
             elif prop.type_name in self.models:
                 child = self.models[prop.type_name]
+                if child.alias_size is not None:
+                    raise prop.line.error(f"string alias {prop.type_name} is not registered")
                 if child.entry is not None:
                     raise prop.line.error("processes cannot be object properties")
                 if any(self.receivers[path[:index]].name == child.name for index in range(len(path) + 1)):
                     raise prop.line.error("recursive object properties are not supported")
                 self.collect(child, (*path, prop.name))
-            elif prop.type_name not in TYPES or prop.type_name in {"Unit", "ID"}:
+            elif normalize_type(prop.type_name) not in TYPES or prop.type_name in {"Unit", "ID"}:
                 raise prop.line.error(f"unsupported property type: {prop.type_name}")
 
     def label(self):
@@ -196,7 +200,7 @@ class Compiler:
                 return "ID"
             for prop in parent.props:
                 if prop.name == path[-1]:
-                    return "String" if prop.is_array else prop.type_name
+                    return "String" if prop.is_array else normalize_type(prop.type_name)
         raise line.error(f"unknown property: {'.'.join(path)}")
 
     def access(self, path):
@@ -478,9 +482,35 @@ class Compiler:
                 falls = False
             else:
                 match = re.fullmatch(r"let\s+([a-z][A-Za-z0-9_]*)\s*=\s*(.+)", line.text)
+                tuple_match = re.fullmatch(r"let\s+\((.+)\)\s*=\s*(.+)", line.text)
                 array_assignment = re.fullmatch(r"((?:self|current|global)(?:\.[a-z][A-Za-z0-9_]*)+\[[^:\]]+\])\s*=\s*(.+)", line.text)
                 assignment = re.fullmatch(r"((?:self|current|global)(?:\.[a-z][A-Za-z0-9_]*)+)\s*=\s*(.+)", line.text)
-                if match:
+                if tuple_match:
+                    names_text, rhs = tuple_match.groups()
+                    names = [part.strip() for part in names_text.split(",")]
+                    if len(names) < 2 or any(not re.fullmatch(r"[a-z][A-Za-z0-9_]*", name) for name in names):
+                        raise line.error("invalid tuple destructuring")
+                    if len(set(names)) != len(names) or any(name in {"self", "current", "global"} for name in names):
+                        raise line.error("duplicate or reserved tuple binding")
+                    expr = expression(line, rhs)
+                    if not (expr.kind == "call" and expr.children[0].kind == "field"):
+                        raise line.error("tuple destructuring requires a method call")
+                    destination = f"tuple_{line.path.stem}_{line.number}"
+                    token = self.call(expr, env, receiver, line, destination)
+                    if not isinstance(token, tuple) or len(token) != len(names):
+                        raise line.error(f"expected {len(names)} return values, got {token}")
+                    binds = "frame"
+                    for index, (name, subtoken) in enumerate(zip(names, token)):
+                        key = f"local_{line.path.stem}_{line.number}_{name}"
+                        if subtoken == "Unit":
+                            value = "VUnit"
+                        else:
+                            component = f"(asTuple (get {quoted(destination)} frame) !! {index})"
+                            value = f"({VALUES[subtoken][0]} ({VALUES[subtoken][1]} {component}))"
+                        binds = f"bind {quoted(key)} {value} ({binds})"
+                        env[name] = (subtoken, key)
+                    self.emit(f"Local (\\frame -> {binds})")
+                elif match:
                     name, rhs = match.groups()
                     if name in {"self", "current", "global"}:
                         raise line.error(f"{name} is reserved")

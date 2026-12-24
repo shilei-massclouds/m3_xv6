@@ -1,3 +1,6 @@
+import "sector.spec"
+import "../../fs/buffer/block.spec"
+
 props:
     capability: Int = newInt()
     sectors: [Sector] = newSectors(self.capability)
@@ -18,3 +21,15 @@ write(index: Int, sector: Sector) -> Int:
     let read_back = self.sectors[index]
     ensures(read_back == sector)
     RETURN 0
+
+rw(index: Int, isWriting: Bool) -> (Int, Block):
+    let (ret, sector0) = self.read(index * 2)
+    IF ret /= 0:
+        RETURN (ret, newBlock())
+
+    let (ret, sector1) = self.read(index * 2 + 1)
+    IF ret /= 0:
+        RETURN (ret, newBlock())
+
+    let block = sector0 ++ sector1
+    RETURN (0, block)

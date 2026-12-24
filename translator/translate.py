@@ -211,9 +211,17 @@ def element_size(model):
 
 
 def member_type(prop):
-    if prop.is_array:
+    if prop.is_array or prop.type_name in STRING_TYPES:
         return "Strings.StringToken"
     return haskell_type(prop.type_name, prop.line)
+
+
+def is_pure_initializer(prop):
+    if prop.initializer.kind == "integer":
+        return normalize_type(prop.type_name) == "Int"
+    return (prop.initializer.kind == "name"
+            and prop.initializer.value in {"True", "False"}
+            and normalize_type(prop.type_name) == "Bool")
 
 
 def initialized_props(props, models):
@@ -248,7 +256,10 @@ def initialized_props(props, models):
         else:
             value = render(prop.initializer, prop.line, bindings)
         bindings[prop.name] = f"initial_{prop.name}"
-        initializers.append(f"    {bindings[prop.name]} <- {value}\n")
+        if is_pure_initializer(prop):
+            initializers.append(f"    let {bindings[prop.name]} = {value}\n")
+        else:
+            initializers.append(f"    {bindings[prop.name]} <- {value}\n")
     return "".join(initializers), [f"{name} = {value}" for name, value in bindings.items()]
 
 
@@ -826,6 +837,28 @@ def discover_specs(initial_paths):
     return discovered
 
 
+def signature_type_names(section):
+    match = re.fullmatch(rf"[a-z][A-Za-z0-9_]*\s*\(([^()]*)\)\s*(?:->\s*(.+))?:\s*", section.header.text)
+    if not match:
+        return set()
+    parameters, result = match.groups()
+    names = set()
+    for parameter in parameters.split(",") if parameters.strip() else []:
+        parameter_match = re.fullmatch(rf"\s*[a-z][A-Za-z0-9_]*\s*:\s*({IDENTIFIER})\s*", parameter)
+        if parameter_match:
+            names.add(parameter_match[1])
+    if result:
+        text = result.strip()
+        if text.startswith("(") and text.endswith(")"):
+            for part in text[1:-1].split(","):
+                part = part.strip()
+                if re.fullmatch(IDENTIFIER, part):
+                    names.add(part)
+        elif re.fullmatch(IDENTIFIER, text):
+            names.add(text)
+    return names
+
+
 def translate(source_dir, output_dir, template_dir, build_executable=False, verify_path=None):
     source_dir = source_dir.resolve()
     entry = (verify_path or source_dir / "__verify__.spec").resolve()
@@ -855,6 +888,9 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
     # A spec's declared type spelling is authoritative, e.g. spinlock.spec -> SpinLock.
     requested = {field.type_name for field in globals_} | local_types
     requested.update(prop.type_name for spec in models.values() for prop in spec.props)
+    for spec in models.values():
+        for section in [*spec.methods, *([spec.entry] if spec.entry else [])]:
+            requested.update(signature_type_names(section))
     renamed = {}
     for name, spec in models.items():
         spellings = {kind for kind in requested if kind.casefold() == name.casefold()}
@@ -868,6 +904,10 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
             raise SpecError(f"duplicate model type: {canonical}")
         renamed[canonical] = replace(spec, name=canonical)
     models = renamed
+    for name, spec in models.items():
+        size = element_size(spec)
+        if size is not None:
+            register_string_type(name, size)
     atomic_types = atomic_registry(atomic_lines, models)
     needed = {field.type_name for field in globals_} | local_types
     todo = list(needed)
@@ -879,6 +919,11 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
             if prop.type_name not in TYPES and prop.type_name not in needed:
                 needed.add(prop.type_name)
                 todo.append(prop.type_name)
+        for section in [*models[name].methods, *([models[name].entry] if models[name].entry else [])]:
+            for type_name in signature_type_names(section):
+                if type_name not in TYPES and type_name not in needed:
+                    needed.add(type_name)
+                    todo.append(type_name)
     models = {name: spec for name, spec in models.items() if name in needed}
     string_types = {name: element_size(spec) for name, spec in models.items() if element_size(spec) is not None}
     for name, size in string_types.items():
