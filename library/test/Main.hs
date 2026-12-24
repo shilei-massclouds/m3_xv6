@@ -1,5 +1,6 @@
 import qualified Primitives.IDSpec as IDSpec
 import qualified Primitives.AtomicBoolSpec as AtomicBoolSpec
+import qualified Primitives.CollectionSpec as CollectionSpec
 import qualified Primitives.IntTokenScenarios as IntTokenScenarios
 import qualified Primitives.IntTokenSpec as IntTokenSpec
 import qualified Primitives.StringTokenScenarios as StringTokenScenarios
@@ -23,6 +24,7 @@ testObjects :: [(String, [(String, IO ())])]
 testObjects =
     [ ("ID", IDSpec.testCases)
     , ("AtomicBool", AtomicBoolSpec.testCases)
+    , ("Collection", CollectionSpec.testCases)
     , ("Steps", StepsSpec.testCases)
     , ("IntToken", IntTokenSpec.testCases ++ IntTokenScenarios.testCases)
     , ("StringToken", StringTokenSpec.testCases ++ StringTokenScenarios.testCases)

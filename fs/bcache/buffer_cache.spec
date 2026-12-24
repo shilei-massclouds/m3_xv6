@@ -10,7 +10,7 @@ refs:
     # Choice1:
     BufferRef: ListItemRef<Buffer, self.buffers, Int>
     # Choice2:
-    BufferRef: Ref<Buffer>
+    # BufferRef: Ref<Buffer>
 
 bread(blockno: Int) -> BufferRef:
     let ref = self.bget(blockno)
@@ -35,9 +35,9 @@ bget(blockno: Int) -> BufferRef:
 
     let empty_ref = self.buffers.find(\b -> b.refcnt == 0)
     IF Just(ref) == empty_ref:
-        self.buffer.blockno = blockno
-        self.buffer.refcnt = 1
-        self.buffer.valid = False
+        ref.blockno = blockno
+        ref.refcnt = 1
+        ref.valid = False
         self.lock.release()
         RETURN ref
 

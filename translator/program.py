@@ -25,6 +25,33 @@ def register_string_type(name, size):
     VALUE_CONSTRUCTORS[name] = f"VString <$> Strings.newStringTokenOfLength {size}"
 
 
+@dataclass(frozen=True)
+class RefInfo:
+    target: str
+    owner: str
+    path: tuple
+    index_type: str = "Int"
+
+
+REF_TYPES = {}
+MAYBE_PREFIX = "Maybe<"
+
+
+def maybe_type(ref_name):
+    return f"{MAYBE_PREFIX}{ref_name}>"
+
+
+def register_ref_type(name, target, owner, path, index_type="Int"):
+    if index_type != "Int":
+        raise SpecError(f"unsupported reference index type for {name}: {index_type}")
+    if name in TYPES or name in VALUES or name in REF_TYPES or name in STRING_TYPES:
+        raise SpecError(f"duplicate or reserved reference type: {name}")
+    REF_TYPES[name] = RefInfo(target, owner, tuple(path), index_type)
+    TYPES[name] = "IntToken"
+    VALUES[name] = ("VRef", "asRef")
+    VALUES[maybe_type(name)] = ("VMaybeRef", "asMaybeRef")
+
+
 def normalize_type(token):
     if isinstance(token, tuple):
         return tuple(normalize_type(item) for item in token)
@@ -106,6 +133,8 @@ class Compiler:
         self.named_labels = {}
         self.last_shared = None
         self.array_sizes = {}
+        self.list_models = {}
+        self.lambda_items = {}
         self.next_label = 0
         self.next_alloc = 0
         self.collect(root, ())
@@ -127,9 +156,13 @@ class Compiler:
             if prop.is_array:
                 element = self.models.get(prop.type_name)
                 size = self.element_size(element)
-                if size is None:
-                    raise prop.line.error(f"array element {prop.type_name} must be one fixed-length string")
-                self.array_sizes[(*path, prop.name)] = size
+                if size is not None:
+                    self.array_sizes[(*path, prop.name)] = size
+                elif element is not None and element.entry is None:
+                    self.list_models[(*path, prop.name)] = element
+                else:
+                    raise prop.line.error(
+                        f"array element {prop.type_name} must be a fixed-length string or object model")
             elif prop.type_name in STRING_TYPES:
                 pass
             elif prop.type_name in self.models:
@@ -168,10 +201,17 @@ class Compiler:
                 continue
             env = {name: (kind, f"arg_{name}") for name, kind in method.params}
             self.named_labels = {}
-            if self.block(self.parse_body(method.section), env, path, method.result):
+            statements = self.parse_body(method.section)
+            if self.block(statements, env, path, method.result):
                 if method.result != "Unit":
-                    raise method.section.header.error("every method path must RETURN a value")
-                self.emit("Return (\\_ -> VUnit)")
+                    last = statements[-1] if statements else None
+                    if (last is not None and not isinstance(last, self.conditional)
+                            and re.fullmatch(r"ensures\s*\(\s*False\s*\)", last.text)):
+                        self.emit('Return (\\_ -> error "method ended after a failed assertion")')
+                    else:
+                        raise method.section.header.error("every method path must RETURN a value")
+                else:
+                    self.emit("Return (\\_ -> VUnit)")
         code = [re.sub(r"@\d+@", lambda match: str(self.labels[match[0]]), step) for step in self.code]
         return "[ " + "\n    , ".join(code) + "\n    ]"
 
@@ -200,7 +240,10 @@ class Compiler:
                 return "ID"
             for prop in parent.props:
                 if prop.name == path[-1]:
-                    return "String" if prop.is_array else normalize_type(prop.type_name)
+                    if prop.is_array:
+                        element = self.models.get(prop.type_name)
+                        return "String" if self.element_size(element) is not None else f"List<{prop.type_name}>"
+                    return normalize_type(prop.type_name)
         raise line.error(f"unknown property: {'.'.join(path)}")
 
     def access(self, path):
@@ -214,6 +257,66 @@ class Compiler:
             label = field if model.name == self.root.name else f"{model.name}.{field}"
             return f"({self.access(parent)} {{{label} = {nested}}})"
         return replace((), list(path))
+
+    def ref_list_paths(self, info):
+        matches = []
+        for path, model in self.receivers.items():
+            if model.name != info.owner:
+                continue
+            candidate = (*path, *info.path)
+            list_model = self.list_models.get(candidate)
+            if list_model is not None and list_model.name == info.target:
+                matches.append(candidate)
+        return matches
+
+    def ref_list_path(self, info, line):
+        matches = self.ref_list_paths(info)
+        if not matches:
+            raise line.error(
+                f"reference list is not part of this shared object: "
+                f"{'.'.join((info.owner, *info.path))}")
+        if len(matches) != 1:
+            raise line.error(f"reference owner {info.owner} has no unique static path in this shared object")
+        return matches[0]
+
+    def ref_field(self, base_token, field, line):
+        info = REF_TYPES.get(base_token)
+        if info is None:
+            raise line.error(f"not a reference type: {base_token}")
+        model = self.models.get(info.target)
+        if model is None:
+            raise line.error(f"unknown reference target: {info.target}")
+        list_path = self.ref_list_path(info, line)
+        prop = next((prop for prop in model.props if prop.name == field), None)
+        if prop is None:
+            raise line.error(f"unknown {model.name} field: {field}")
+        if prop.is_array:
+            raise line.error(f"reference field access requires a scalar field: {field}")
+        token = normalize_type(prop.type_name)
+        if token not in VALUES or token in {"Unit", "ID"} or token in REF_TYPES:
+            raise line.error(f"unsupported reference field type: {prop.type_name}")
+        return info, list_path, prop, token
+
+    def lambda_field(self, field, parameter, line):
+        model_name, item_code = self.lambda_items[parameter]
+        model = self.models[model_name]
+        prop = next((prop for prop in model.props if prop.name == field), None)
+        if prop is None:
+            raise line.error(f"unknown {model_name} field: {field}")
+        if prop.is_array:
+            raise line.error("lambda field access requires a scalar field")
+        token = normalize_type(prop.type_name)
+        if token not in VALUES or token in {"Unit", "ID"} or token in REF_TYPES:
+            raise line.error(f"unsupported lambda field type: {prop.type_name}")
+        return token, f"({item_code}.{field})"
+
+    def ref_field_code(self, base_token, key, field, line, reads):
+        info, list_path, prop, token = self.ref_field(base_token, field, line)
+        index_code = f"({VALUES[base_token][1]} (get {quoted(key)} frame))"
+        getter = f"(\\item -> item.{field})"
+        code = f"(Collections.selectAt {index_code} (map {getter} {self.access(list_path)}))"
+        reads.append(list_path)
+        return token, code
 
     def value(self, expr, env, receiver, line, reads):
         def sub(term):
@@ -243,6 +346,12 @@ class Compiler:
                 return token, f"({VALUES[token][1]} (get {quoted('current.' + value)} frame))"
             if terms == (Expr("name", "self"),) and receiver is None:
                 raise line.error("self is only available in shared object methods; use current.<field> for process locals or global.<object> for shared objects")
+            if terms[0].kind == "name" and terms[0].value in self.lambda_items:
+                return self.lambda_field(value, terms[0].value, line)
+            if terms[0].kind == "name" and terms[0].value in env:
+                base_token, key = env[terms[0].value]
+                if base_token in REF_TYPES:
+                    return self.ref_field_code(base_token, key, value, line, reads)
             if value == "len":
                 token, code = sub(terms[0])
                 expect(token, "String")
@@ -358,6 +467,42 @@ class Compiler:
         self.last_shared = len(self.code)
         self.emit(f"Shared {label} Quiet (\\shared frame -> {body})")
 
+    def find_call(self, target, args, env, receiver, line, destination):
+        if len(args) != 1 or args[0].kind != "lambda":
+            raise line.error("find expects a single lambda argument")
+        if destination is None:
+            raise line.error("find must be bound with let")
+        element = self.list_models[target]
+        candidates = []
+        for name, info in REF_TYPES.items():
+            if info.target != element.name:
+                continue
+            if target in self.ref_list_paths(info):
+                candidates.append(name)
+        if len(candidates) != 1:
+            raise line.error(f"expected one ListItemRef declaration for list {'.'.join(target)}")
+        ref_type = candidates[0]
+        parameter = args[0].value
+        if parameter in {"self", "current", "global"}:
+            raise line.error(f"reserved lambda parameter: {parameter}")
+        body = args[0].children[0]
+        saved = self.lambda_items
+        self.lambda_items = {**saved, parameter: (element.name, "item")}
+        try:
+            reads = []
+            token, bool_code = self.value(body, env, receiver, line, reads)
+        finally:
+            self.lambda_items = saved
+        if token != "Bool":
+            raise line.error("find lambda must return Bool")
+        if reads:
+            raise line.error("find lambda cannot read shared fields directly")
+        maybe_token = maybe_type(ref_type)
+        found_code = f"(Collections.findIndex (\\item -> {bool_code}) {self.access(target)})"
+        binding = f"bind {quoted(destination)} {self.pack(maybe_token, found_code)} frame"
+        self.shared(line, "read-" + ".".join(target), f"(shared, {binding})")
+        return maybe_token
+
     def call(self, expr, env, receiver, line, destination=None):
         if expr.kind != "call":
             raise line.error("expected a method call")
@@ -368,6 +513,10 @@ class Compiler:
         else:
             raise line.error("expected a method call with an explicit receiver, "
                              "such as self.method(...) or global.object.method(...)")
+        if target in self.list_models:
+            if name == "find":
+                return self.find_call(target, args, env, receiver, line, destination)
+            raise line.error(f"unsupported list method: {name}")
         if target and target not in self.receivers and self.field_type(target, line) == "AtomicBool":
             expected_count = {"swap": 1, "store": 1}.get(name)
             if expected_count is None or len(args) != expected_count:
@@ -409,6 +558,39 @@ class Compiler:
         self.emit(instruction)
         return method.result
 
+    def ref_write(self, base_token, key, field, rhs_expr, env, receiver, line):
+        info, list_path, prop, expected = self.ref_field(base_token, field, line)
+        token, value_code, _ = self.expression(rhs_expr, env, receiver, line)
+        if token != expected:
+            raise line.error(f"expected {expected} for reference field {field}, got {token}")
+        index_code = f"({VALUES[base_token][1]} (get {quoted(key)} frame))"
+        getter = f"(\\item -> item.{field})"
+        setter = f"(\\value item -> item {{{info.target}.{field} = value}})"
+        updated = (f"(Collections.updateFieldAt {index_code} {getter} {setter} "
+                   f"{value_code} {self.access(list_path)})")
+        self.shared(line, "write-" + ".".join((*list_path, field)),
+                    f"({self.update(list_path, updated)}, frame)")
+
+    def just_pattern(self, condition, env):
+        if condition.kind != "binary" or condition.value != "==":
+            return None
+        left, right = condition.children
+        for call, other in ((left, right), (right, left)):
+            if (call.kind != "call" or len(call.children) != 2
+                    or call.children[0] != Expr("name", "Just")
+                    or call.children[1].kind != "name"):
+                continue
+            if other.kind != "name" or other.value not in env:
+                continue
+            token, _ = env[other.value]
+            if not (token.startswith(MAYBE_PREFIX) and token.endswith(">")):
+                continue
+            ref_type = token[len(MAYBE_PREFIX):-1]
+            if ref_type not in REF_TYPES:
+                continue
+            return call.children[1].value, ref_type, other
+        return None
+
     def block(self, statements, inherited, receiver, result_type):
         env = inherited.copy()
         falls = True
@@ -417,19 +599,43 @@ class Compiler:
             if not falls:
                 raise line.error("unreachable statement after RETURN")
             if isinstance(statement, self.conditional):
-                token, code, _ = self.expression(statement.condition, env, receiver, line)
-                if token != "Bool":
-                    raise line.error("IF requires a Bool condition")
+                pattern = self.just_pattern(statement.condition, env)
                 yes, no, end = self.label(), self.label(), self.label()
-                self.emit(f"Branch {self.points[line]} ({local_function('Atomic.asPredicate ' + code)}) {yes} {no}")
-                self.mark(yes)
-                yes_falls = self.block(statement.yes, env, receiver, result_type)
-                if yes_falls:
-                    self.emit(f"Goto {end}")
-                self.mark(no)
-                no_falls = self.block(statement.no, env, receiver, result_type)
-                self.mark(end)
-                falls = yes_falls or no_falls
+                if pattern is not None:
+                    ref_name, ref_type, maybe_expr = pattern
+                    if ref_name in {"self", "current", "global"}:
+                        raise line.error(f"reserved Just pattern variable: {ref_name}")
+                    reads = []
+                    _, maybe_code = self.value(maybe_expr, env, receiver, line, reads)
+                    if reads:
+                        raise line.error("Just pattern must use a bound Maybe value")
+                    self.emit(f"Branch {self.points[line]} "
+                              f"(\\frame -> Atomic.asPredicate (fst {maybe_code})) {yes} {no}")
+                    self.mark(yes)
+                    ref_key = f"pattern_{line.path.stem}_{line.number}_{ref_name}"
+                    self.emit(f"Local (\\frame -> bind {quoted(ref_key)} "
+                              f"(VRef (snd {maybe_code})) frame)")
+                    yes_env = {**env, ref_name: (ref_type, ref_key)}
+                    yes_falls = self.block(statement.yes, yes_env, receiver, result_type)
+                    if yes_falls:
+                        self.emit(f"Goto {end}")
+                    self.mark(no)
+                    no_falls = self.block(statement.no, env, receiver, result_type)
+                    self.mark(end)
+                    falls = yes_falls or no_falls
+                else:
+                    token, code, _ = self.expression(statement.condition, env, receiver, line)
+                    if token != "Bool":
+                        raise line.error("IF requires a Bool condition")
+                    self.emit(f"Branch {self.points[line]} ({local_function('Atomic.asPredicate ' + code)}) {yes} {no}")
+                    self.mark(yes)
+                    yes_falls = self.block(statement.yes, env, receiver, result_type)
+                    if yes_falls:
+                        self.emit(f"Goto {end}")
+                    self.mark(no)
+                    no_falls = self.block(statement.no, env, receiver, result_type)
+                    self.mark(end)
+                    falls = yes_falls or no_falls
             elif line.text == "RETURN" or line.text.startswith("RETURN "):
                 source = line.text.removeprefix("RETURN").strip()
                 if source:
@@ -485,6 +691,8 @@ class Compiler:
                 tuple_match = re.fullmatch(r"let\s+\((.+)\)\s*=\s*(.+)", line.text)
                 array_assignment = re.fullmatch(r"((?:self|current|global)(?:\.[a-z][A-Za-z0-9_]*)+\[[^:\]]+\])\s*=\s*(.+)", line.text)
                 assignment = re.fullmatch(r"((?:self|current|global)(?:\.[a-z][A-Za-z0-9_]*)+)\s*=\s*(.+)", line.text)
+                ref_assignment = re.fullmatch(
+                    r"([a-z][A-Za-z0-9_]*)\s*\.\s*([a-z][A-Za-z0-9_]*)\s*=(?!=)\s*(.+)", line.text)
                 if tuple_match:
                     names_text, rhs = tuple_match.groups()
                     names = [part.strip() for part in names_text.split(",")]
@@ -562,6 +770,15 @@ class Compiler:
                         if expected != token or token == "ID":
                             raise line.error(f"expected writable {expected} field")
                         self.shared(line, "write-" + ".".join(path), f"({self.update(path, code)}, frame)")
+                elif ref_assignment:
+                    base_name, field, rhs = ref_assignment.groups()
+                    if base_name not in env:
+                        raise line.error(f"unknown reference local: {base_name}")
+                    base_token, key = env[base_name]
+                    if base_token not in REF_TYPES:
+                        raise line.error(f"{base_name} is not a reference")
+                    self.ref_write(base_token, key, field,
+                                   expression(line, rhs), env, receiver, line)
                 else:
                     self.call(expression(line), env, receiver, line)
         return falls

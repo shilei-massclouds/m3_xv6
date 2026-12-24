@@ -1,5 +1,5 @@
 import "sector.spec"
-import "../../fs/buffer/block.spec"
+import "block.spec"
 
 props:
     capability: Int = newInt()

@@ -77,6 +77,12 @@ instance TokenRefinement IntToken where
         let (matched, unmatched) = refinementGuards tokenGuard (matches token)
         in (IntToken value matched identity, IntToken value unmatched identity)
 
+selectInt :: Predicate -> IntToken -> IntToken -> IntToken
+selectInt (Predicate condition conditionGuard) (IntToken left leftGuard _) (IntToken right rightGuard _) =
+    IntToken (SBV.ite condition left right)
+             (conditionGuard SBV..&& (condition SBV..=> leftGuard) SBV..&& (SBV.sNot condition SBV..=> rightGuard))
+             Nothing
+
 refinementGuards :: SBV.SBool -> Predicate -> (SBV.SBool, SBV.SBool)
 refinementGuards tokenGuard (Predicate condition conditionGuard) =
     let sharedGuard = tokenGuard SBV..&& conditionGuard

@@ -1,5 +1,5 @@
 module Primitives.AtomicBool
-    ( AtomicBool, BoolToken, boolean, fromPredicate, asPredicate
+    ( AtomicBool, BoolToken, boolean, fromPredicate, asPredicate, selectBool
     , newAtomicBool, atomicBoolID, swap, store
     ) where
 
@@ -18,6 +18,13 @@ fromPredicate = BoolToken
 
 asPredicate :: BoolToken -> Predicate
 asPredicate (BoolToken predicate) = predicate
+
+selectBool :: Predicate -> BoolToken -> BoolToken -> BoolToken
+selectBool (Predicate condition conditionGuard)
+           (BoolToken (Predicate left leftGuard))
+           (BoolToken (Predicate right rightGuard)) =
+    BoolToken (Predicate (SBV.ite condition left right)
+        (conditionGuard SBV..&& (condition SBV..=> leftGuard) SBV..&& (SBV.sNot condition SBV..=> rightGuard)))
 
 instance TokenEquality BoolToken where
     BoolToken (Predicate left leftGuard) == BoolToken (Predicate right rightGuard) =

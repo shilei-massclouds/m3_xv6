@@ -14,6 +14,7 @@ module Primitives.StringToken
     , slice
     , sliceFrom
     , sameString
+    , selectString
     , TokenRefinement(refineBy)
     ) where
 
@@ -25,22 +26,43 @@ import GHC.Records (HasField(getField))
 import Primitives.ID (newID)
 import Primitives.ID.Internal (ID(..))
 import Primitives.IntToken.Internal
-    (IntToken(..), Predicate(..), Proof, TokenEquality((==)), TokenRefinement(refineBy))
+    (IntToken(..), Predicate(..), Proof, TokenEquality((==)), TokenRefinement(refineBy), selectInt)
 import qualified Primitives.IntToken.Internal as Int
 
-data StringToken = StringToken [Piece] SBV.SBool (Maybe ID)
+data StringToken
+    = StringToken [Piece] SBV.SBool (Maybe ID)
+    | StringChoice Predicate StringToken StringToken
 
 data Piece = Piece ID IntToken IntToken
 
 type StringEquality = Predicate
 
+selectString :: Predicate -> StringToken -> StringToken -> StringToken
+selectString = StringChoice
+
+stringGuard :: StringToken -> SBV.SBool
+stringGuard (StringToken _ guard _) = guard
+stringGuard (StringChoice (Predicate condition conditionGuard) left right) =
+    conditionGuard SBV..&& (condition SBV..=> stringGuard left)
+        SBV..&& (SBV.sNot condition SBV..=> stringGuard right)
+
+restrictToken :: SBV.SBool -> StringToken -> StringToken
+restrictToken extra (StringToken pieces guard identity) =
+    StringToken pieces (extra SBV..&& guard) identity
+restrictToken extra (StringChoice (Predicate condition conditionGuard) left right) =
+    StringChoice (Predicate condition (extra SBV..&& conditionGuard)) left right
+
 stringTokenID :: StringToken -> Maybe ID
 stringTokenID (StringToken _ _ identity) = identity
+stringTokenID (StringChoice _ _ _) = Nothing
 
 instance TokenRefinement StringToken where
-    refineBy matches token@(StringToken pieces tokenGuard identity) =
-        let (matched, unmatched) = Int.refinementGuards tokenGuard (matches token)
-        in (StringToken pieces matched identity, StringToken pieces unmatched identity)
+    refineBy matches token =
+        let Predicate condition conditionGuard = matches token
+            sharedGuard = stringGuard token SBV..&& conditionGuard
+        in ( restrictToken (sharedGuard SBV..&& condition) token
+           , restrictToken (sharedGuard SBV..&& SBV.sNot condition) token
+           )
 
 newStringToken :: Proof StringToken
 newStringToken = do
@@ -72,13 +94,20 @@ byteID byte
 infixr 5 ++
 
 (++) :: StringToken -> StringToken -> StringToken
-StringToken left leftGuard _ ++ StringToken right rightGuard _ =
-    StringToken (foldr prependPiece right left) (leftGuard SBV..&& rightGuard) Nothing
+left ++ right = case (left, right) of
+    (StringChoice predicate leftLeft leftRight, _) ->
+        StringChoice predicate (leftLeft ++ right) (leftRight ++ right)
+    (_, StringChoice predicate rightLeft rightRight) ->
+        StringChoice predicate (left ++ rightLeft) (left ++ rightRight)
+    (StringToken leftPieces leftGuard _, StringToken rightPieces rightGuard _) ->
+        StringToken (foldr prependPiece rightPieces leftPieces) (leftGuard SBV..&& rightGuard) Nothing
 
 stringLength :: StringToken -> IntToken
 stringLength (StringToken pieces guard _) =
     let IntToken size boundsGuard _ = sum (map pieceLength pieces)
     in IntToken size (guard SBV..&& boundsGuard) Nothing
+stringLength (StringChoice predicate left right) =
+    selectInt predicate (stringLength left) (stringLength right)
 
 instance HasField "len" StringToken IntToken where
     getField = stringLength
@@ -87,14 +116,23 @@ pieceLength :: Piece -> IntToken
 pieceLength (Piece _ lower upper) = upper - lower
 
 slice :: IntToken -> IntToken -> StringToken -> StringToken
-slice (IntToken start startGuard _) (IntToken end endGuard _) (StringToken pieces guard _) =
+slice start end token = case token of
+    StringToken pieces guard _ -> sliceToken start end pieces guard
+    StringChoice predicate left right ->
+        StringChoice predicate (slice start end left) (slice start end right)
+
+sliceToken :: IntToken -> IntToken -> [Piece] -> SBV.SBool -> StringToken
+sliceToken (IntToken start startGuard _) (IntToken end endGuard _) pieces guard =
     let lower = IntToken start (SBV.literal True) Nothing
         upper = maxBoundToken lower (IntToken end (SBV.literal True) Nothing)
         (_, clipped) = mapAccumL (slicePiece lower upper) 0 pieces
     in StringToken (foldr prependPiece [] clipped) (guard SBV..&& startGuard SBV..&& endGuard) Nothing
 
 sliceFrom :: IntToken -> StringToken -> StringToken
-sliceFrom start token = slice start (stringLength token) token
+sliceFrom start token = case token of
+    StringToken _ _ _ -> slice start (stringLength token) token
+    StringChoice predicate left right ->
+        StringChoice predicate (sliceFrom start left) (sliceFrom start right)
 
 slicePiece :: IntToken -> IntToken -> IntToken -> Piece -> (IntToken, Piece)
 slicePiece start end offset piece@(Piece source lower _) =
@@ -122,12 +160,30 @@ sameString :: StringToken -> StringToken -> StringEquality
 sameString = (==)
 
 instance TokenEquality StringToken where
-    left@(StringToken leftPieces leftGuard _) == right@(StringToken rightPieces rightGuard _) =
-        let sameLength = intValue (stringLength left) SBV..== intValue (stringLength right)
-            sameOrigins = SBV.sAnd [agree leftPiece rightPiece
-                                  | leftPiece <- positioned leftPieces
-                                  , rightPiece <- positioned rightPieces]
-        in Predicate (sameLength SBV..&& sameOrigins) (leftGuard SBV..&& rightGuard)
+    left == right = case (left, right) of
+        (StringChoice predicate leftLeft leftRight, _) ->
+            choiceEqual predicate leftLeft leftRight right
+        (_, StringChoice predicate rightLeft rightRight) ->
+            choiceEqual predicate rightLeft rightRight left
+        (StringToken leftPieces leftGuard _, StringToken rightPieces rightGuard _) ->
+            let sameLength = intValue (stringLengthToken leftPieces leftGuard) SBV..== intValue (stringLengthToken rightPieces rightGuard)
+                sameOrigins = SBV.sAnd [agree leftPiece rightPiece
+                                      | leftPiece <- positioned leftPieces
+                                      , rightPiece <- positioned rightPieces]
+            in Predicate (sameLength SBV..&& sameOrigins) (leftGuard SBV..&& rightGuard)
+
+choiceEqual :: Predicate -> StringToken -> StringToken -> StringToken -> Predicate
+choiceEqual (Predicate condition conditionGuard) left right other =
+    let Predicate leftCondition leftGuard = left == other
+        Predicate rightCondition rightGuard = right == other
+    in Predicate (SBV.ite condition leftCondition rightCondition)
+                 (conditionGuard SBV..&& (condition SBV..=> leftGuard)
+                     SBV..&& (SBV.sNot condition SBV..=> rightGuard))
+
+stringLengthToken :: [Piece] -> SBV.SBool -> IntToken
+stringLengthToken pieces guard =
+    let IntToken size boundsGuard _ = sum (map pieceLength pieces)
+    in IntToken size (guard SBV..&& boundsGuard) Nothing
 
 data PositionedPiece = PositionedPiece ID SBV.SInteger SBV.SInteger SBV.SInteger
 

@@ -126,6 +126,22 @@ testCases =
         case results of
             [Refuted _] -> pure ()
             _ -> fail ("expected a length counterexample, got " Prelude.++ show results))
+
+    , ("symbolic-choice", runProof $ do
+        selector <- newIntToken
+        left <- newStringToken
+        right <- newStringToken
+        assume (stringLength left == 2)
+        assume (stringLength right == 3)
+        let condition = selector == 0
+            chosen = selectString condition left right
+        ensure (chosen.len == stringLength (selectString condition left right))
+        ensure (sameString (slice 0 1 chosen)
+            (selectString condition (slice 0 1 left) (slice 0 1 right)))
+        ensure ((chosen == left) .||. (chosen == right))
+        let (selected, _) = refineBy (\token -> token.len <= 2) chosen
+        ensure (selected.len <= 2)
+        ensure (sameString (selectString condition left left) left))
     ]
 
 expectResults :: [ProofResult] -> Proof () -> IO ()

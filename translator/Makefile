@@ -5,18 +5,19 @@ PYTHON ?= python3
 OBJ ?= fs/file
 MAX_STEPS ?= 64
 
-TEST_CASES := Schedule SpinLock AtomicCalls
-DEFAULT_CASES := Schedule SpinLock AtomicCalls
+TEST_CASES := Schedule SpinLock AtomicCalls References
+DEFAULT_CASES := Schedule SpinLock AtomicCalls References
 SELECTED_CASES := $(if $(strip $(CASE)),$(strip $(CASE)),$(DEFAULT_CASES))
 SUITE_Schedule := schedule-tests
 SUITE_SpinLock := spinlock-tests
 SUITE_AtomicCalls := atomic-calls-tests
+SUITE_References := references-tests
 
 ifneq ($(filter-out $(TEST_CASES),$(SELECTED_CASES)),)
 $(error Unknown translator test case: $(CASE). Run `make -C translator list-tests` for available cases)
 endif
 
-.PHONY: test spec-test list-tests prepare-Schedule prepare-SpinLock prepare-AtomicCalls
+.PHONY: test spec-test list-tests prepare-Schedule prepare-SpinLock prepare-AtomicCalls prepare-References
 
 test: $(addprefix prepare-,$(SELECTED_CASES))
 	cd .. && $(CABAL) $(CABAL_ARGS) test --builddir="$(CABAL_BUILDDIR)" $(foreach name,$(SELECTED_CASES),$(SUITE_$(name))) --test-show-details=direct
@@ -29,6 +30,9 @@ prepare-SpinLock:
 
 prepare-AtomicCalls:
 	cd .. && $(PYTHON) translator/translate.py translator/test/atomic-calls build/translator-test/atomic-calls
+
+prepare-References:
+	cd .. && $(PYTHON) translator/translate.py translator/test/references build/translator-test/references
 
 spec-test:
 	cd .. && $(PYTHON) translator/run_spec_tests.py "$(OBJ)" --max-steps "$(MAX_STEPS)"

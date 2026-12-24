@@ -10,7 +10,8 @@ from pathlib import Path
 from string import Template
 
 from syntax import Expr, IDENTIFIER, Line, Section, SpecError, expression, sections, spec_imports
-from program import Compiler, TYPES, VALUES, signature, register_string_type, normalize_type, STRING_TYPES
+from program import (Compiler, TYPES, VALUES, signature, register_string_type, register_ref_type,
+                     normalize_type, STRING_TYPES, REF_TYPES)
 
 
 CONSTRUCTORS = {"newInt": ("newIntToken", 0), "newIntAtLeast": ("newIntTokenAtLeast", 1),
@@ -24,7 +25,8 @@ IMPORTS = """import Prelude hiding ((==), (/=), (<), (<=), (>), (>=), id)
 import Primitives.ID (ID, newID)
 import Primitives.IntToken
 import qualified Primitives.AtomicBool as Atomic
-import qualified Primitives.StringToken as Strings"""
+import qualified Primitives.StringToken as Strings
+import qualified Primitives.Collection as Collections"""
 
 
 @dataclass(frozen=True)
@@ -38,12 +40,22 @@ class Field:
 
 
 @dataclass(frozen=True)
+class RefDecl:
+    name: str
+    target: str
+    path: tuple
+    index_type: str
+    line: Line
+
+
+@dataclass(frozen=True)
 class Model:
     name: str
     props: list[Field]
     methods: list[Section]
     entry: Section | None
     alias_size: int | None = None
+    refs: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -89,15 +101,17 @@ def fields(section):
 
 
 def array_count(initializer, line):
-    if initializer.kind == "call" and initializer.children[0] == Expr("name", "newSectors"):
+    if initializer.kind == "call" and initializer.children[0] in (
+            Expr("name", "newSectors"), Expr("name", "newList")):
+        callee = initializer.children[0].value
         args = initializer.children[1:]
-        if len(args) == 1:
-            arg = args[0]
-            if arg.kind == "integer" and int(arg.value) > 0:
-                return int(arg.value)
-            if arg.kind == "field" and arg.children == (Expr("name", "self"),):
-                return arg
-    raise line.error("expected newSectors(N) with a positive literal count or self.<field>")
+        count_arg = args[0] if args else None
+        valid_arity = len(args) == (1 if callee == "newSectors" else 2)
+        if valid_arity and count_arg.kind == "integer" and int(count_arg.value) > 0:
+            return int(count_arg.value)
+        if valid_arity and count_arg.kind == "field" and count_arg.children == (Expr("name", "self"),):
+            return count_arg
+    raise line.error("expected newSectors(N) or newList(N, newElement()) with a positive count")
 
 
 def alias_size(section, name):
@@ -110,6 +124,26 @@ def alias_size(section, name):
     if int(size) <= 0:
         raise section.header.error("alias length must be positive")
     return int(size)
+
+
+def parse_refs(section):
+    refs = []
+    names = {"id"}
+    for line in section.flat_body():
+        match = re.fullmatch(
+            rf"({IDENTIFIER})\s*:\s*ListItemRef\s*<\s*({IDENTIFIER})\s*,\s*self((?:\.[a-z][A-Za-z0-9_]*)+)\s*,\s*({IDENTIFIER})\s*>",
+            line.text)
+        if not match:
+            raise line.error("expected Name: ListItemRef<Target, self.list, Int>")
+        name, target, path_text, index_type = match.groups()
+        if not re.fullmatch(r"[A-Z][A-Za-z0-9_]*", name) or name in names:
+            raise line.error(f"invalid or duplicate reference type: {name}")
+        names.add(name)
+        path = tuple(path_text.lstrip(".").split("."))
+        refs.append(RefDecl(name, target, path, index_type, line))
+    if not refs:
+        raise section.header.error("refs: requires at least one reference declaration")
+    return tuple(refs)
 
 
 def model(path, name):
@@ -126,7 +160,14 @@ def model(path, name):
     props = fields(blocks[0])
     methods = []
     entry = None
-    for section in blocks[1:]:
+    refs = ()
+    rest = blocks[1:]
+    if rest and rest[0].header.text == "refs:":
+        if declaration != "props:":
+            raise rest[0].header.error("refs: is only supported on shared object models")
+        refs = parse_refs(rest[0])
+        rest = rest[1:]
+    for section in rest:
         if section.header.text == "entry():" and entry is None:
             entry = section
         elif re.fullmatch(rf"[a-z][A-Za-z0-9_]*\(.*\)(?:\s*->\s*{IDENTIFIER})?:", section.header.text):
@@ -140,7 +181,7 @@ def model(path, name):
             raise entry.header.error("methods on process models are not supported yet")
     elif declaration != "props:":
         raise blocks[0].header.error("shared object models must declare props: instead of locals:")
-    return Model(name, props, methods, entry)
+    return Model(name, props, methods, entry, refs=refs)
 
 
 def render(expr, line, bindings, process_locals=None):
@@ -210,8 +251,16 @@ def element_size(model):
     return None
 
 
-def member_type(prop):
-    if prop.is_array or prop.type_name in STRING_TYPES:
+def member_type(prop, models):
+    if prop.is_array:
+        element = models.get(prop.type_name)
+        if element is not None and element.alias_size is not None:
+            return "Strings.StringToken"
+        model = models.get(prop.type_name)
+        if model is None:
+            raise prop.line.error(f"unknown array element type: {prop.type_name}")
+        return f"[{model.name}.{model.name}]"
+    if prop.type_name in STRING_TYPES:
         return "Strings.StringToken"
     return haskell_type(prop.type_name, prop.line)
 
@@ -232,17 +281,35 @@ def initialized_props(props, models):
         if prop.is_array:
             element = models.get(prop.type_name)
             size = element_size(element) if element else None
-            if size is None:
-                raise prop.line.error(f"array element {prop.type_name} must be one fixed-length string")
-            if isinstance(prop.array_count, int):
-                count_code = str(prop.array_count)
+            if size is not None:
+                initializer = prop.initializer
+                if not (initializer.kind == "call"
+                        and initializer.children[0] == Expr("name", "newSectors")):
+                    raise prop.line.error("string arrays must be initialized with newSectors(...)")
+                if isinstance(prop.array_count, int):
+                    count_code = str(prop.array_count)
+                else:
+                    field_name = prop.array_count.value
+                    target = declared.get(field_name)
+                    if target is None or target.type_name != "Int":
+                        raise prop.line.error("array count must reference an Int field declared earlier")
+                    count_code = bindings[field_name]
+                value = f"Strings.newStringTokenOfLength ({count_code} * {size})"
+            elif element is not None and element.entry is None:
+                initializer = prop.initializer
+                if not (initializer.kind == "call"
+                        and initializer.children[0] == Expr("name", "newList")
+                        and len(initializer.children) == 3):
+                    raise prop.line.error("object lists must be initialized with newList(N, newElement())")
+                if not isinstance(prop.array_count, int):
+                    raise prop.line.error("object list count must be a positive literal")
+                constructor = initializer.children[2]
+                expected = Expr("call", children=(Expr("name", f"new{prop.type_name}"),))
+                if constructor != expected:
+                    raise prop.line.error(f"expected new{prop.type_name}() as list element constructor")
+                value = f"sequence [{element.name}.new{element.name} | _ <- [1 .. {prop.array_count}]]"
             else:
-                field_name = prop.array_count.value
-                target = declared.get(field_name)
-                if target is None or target.type_name != "Int":
-                    raise prop.line.error("array count must reference an Int field declared earlier")
-                count_code = bindings[field_name]
-            value = f"Strings.newStringTokenOfLength ({count_code} * {size})"
+                raise prop.line.error(f"array element {prop.type_name} must be a fixed-length string or object model")
         elif prop.type_name in STRING_TYPES:
             expected = Expr("call", children=(Expr("name", f"new{prop.type_name}"),))
             if prop.initializer != expected:
@@ -326,8 +393,10 @@ def object_source(spec, models, points, processes=(), shared=None, atomic_types=
                        f"    pure (updated, {unwrap})\n")
     if set(names) & {"program", f"new{spec.name}"}:
         raise SpecError(f"{spec.name}: method name conflicts with generated code")
-    imports = sorted({model.name for model in compiler.receivers.values()} - {spec.name})
-    members = ["id :: ID"] + [f"{prop.name} :: {member_type(prop)}" for prop in spec.props]
+    imported_models = ({model.name for model in compiler.receivers.values()}
+                       | {model.name for model in compiler.list_models.values()})
+    imports = sorted(imported_models - {spec.name})
+    members = ["id :: ID"] + [f"{prop.name} :: {member_type(prop, models)}" for prop in spec.props]
     initializers, assignments = initialized_props(spec.props, models)
     fields_text = ", ".join(["id = identity", *assignments])
     exports = ", ".join([f"{spec.name}(..)", f"new{spec.name}", "program", *(f"{spec.name}.{name}" for name in names)])
@@ -859,6 +928,73 @@ def signature_type_names(section):
     return names
 
 
+def model_paths(models, root_name):
+    paths = {}
+    if root_name is None:
+        return paths
+
+    def visit(model_name, path, ancestors):
+        if model_name in ancestors:
+            return
+        paths.setdefault(model_name, []).append(path)
+        spec = models.get(model_name)
+        if spec is None or spec.entry is not None or spec.alias_size is not None:
+            return
+        for prop in spec.props:
+            if prop.is_array:
+                continue
+            child = models.get(prop.type_name)
+            if child is not None and child.entry is None and child.alias_size is None:
+                visit(child.name, (*path, prop.name), ancestors | {model_name})
+
+    visit(root_name, (), set())
+    return paths
+
+
+def register_refs(models, root_name):
+    paths_by_model = model_paths(models, root_name)
+    for model_name, spec in models.items():
+        for ref in spec.refs:
+            target = models.get(ref.target)
+            if target is None:
+                matches = [candidate for candidate in models.values()
+                           if candidate.name.casefold() == ref.target.casefold()]
+                target = matches[0] if len(matches) == 1 else None
+            if target is None or target.entry is not None:
+                raise ref.line.error(f"unknown reference target model: {ref.target}")
+            owner_paths = paths_by_model.get(spec.name, [])
+            if len(owner_paths) != 1:
+                raise ref.line.error(
+                    f"reference owner {spec.name} has no unique path from {root_name}")
+            owner_path = owner_paths[0]
+            current = spec
+            for index, field_name in enumerate(ref.path):
+                prop = next((prop for prop in current.props if prop.name == field_name), None)
+                if prop is None:
+                    raise ref.line.error(f"unknown reference parent field: {'.'.join(ref.path)}")
+                last = index == len(ref.path) - 1
+                if last:
+                    if not prop.is_array:
+                        raise ref.line.error("ListItemRef parent must be an object list field")
+                    element = models.get(prop.type_name)
+                    if element is None or element.alias_size is not None:
+                        raise ref.line.error("ListItemRef parent must be a list of object models")
+                    if element.name != target.name:
+                        raise ref.line.error(
+                            f"ListItemRef target {ref.target} does not match list element {element.name}")
+                else:
+                    if prop.is_array:
+                        raise ref.line.error("ListItemRef parent path cannot traverse a list")
+                    child = models.get(prop.type_name)
+                    if child is None or child.entry is not None:
+                        raise ref.line.error(f"unknown reference parent field: {'.'.join(ref.path)}")
+                    current = child
+            if (ref.name in TYPES or ref.name in STRING_TYPES or ref.name in REF_TYPES
+                    or ref.name in models):
+                raise ref.line.error(f"duplicate or reserved reference type: {ref.name}")
+            register_ref_type(ref.name, target.name, spec.name, ref.path, ref.index_type)
+
+
 def translate(source_dir, output_dir, template_dir, build_executable=False, verify_path=None):
     source_dir = source_dir.resolve()
     entry = (verify_path or source_dir / "__verify__.spec").resolve()
@@ -908,6 +1044,10 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
         size = element_size(spec)
         if size is not None:
             register_string_type(name, size)
+    root_candidates = [field.type_name for field in globals_
+                       if field.type_name in models and models[field.type_name].entry is None]
+    root_name = root_candidates[0] if len(root_candidates) == 1 else None
+    register_refs(models, root_name)
     atomic_types = atomic_registry(atomic_lines, models)
     needed = {field.type_name for field in globals_} | local_types
     todo = list(needed)
@@ -948,7 +1088,8 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
     outputs["Main"] = main
     output_dir.mkdir(parents=True, exist_ok=True)
     for name, body in outputs.items():
-        for module, alias in [("Primitives.AtomicBool", "Atomic"), ("Primitives.StringToken", "Strings")]:
+        for module, alias in [("Primitives.AtomicBool", "Atomic"), ("Primitives.StringToken", "Strings"),
+                              ("Primitives.Collection", "Collections")]:
             declaration = f"import qualified {module} as {alias}\n"
             if f"{alias}." not in body.replace(declaration, ""):
                 body = body.replace(declaration, "")

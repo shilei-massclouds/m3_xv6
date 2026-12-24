@@ -36,7 +36,18 @@ IMPORT = re.compile(r'import\s+"([^"]+)"')
 def source_lines(path):
     source = path.read_text(encoding="utf-8")
     source = re.sub(r"/\*.*?\*/", lambda match: re.sub(r"[^\n]", " ", match[0]), source, flags=re.S)
-    return source.splitlines()
+    lines = []
+    for raw in source.splitlines():
+        result = []
+        quoted = False
+        for char in raw:
+            if char == '"':
+                quoted = not quoted
+            if char == "#" and not quoted:
+                break
+            result.append(char)
+        lines.append("".join(result))
+    return lines
 
 
 def spec_imports(path):
@@ -95,7 +106,7 @@ def sections(path):
 
 
 IDENTIFIER = r"[A-Za-z][A-Za-z0-9_]*"
-TOKEN = re.compile(rf"{IDENTIFIER}|[0-9]+|&&|\|\||\+\+|==|!=|/=|<=|>=|[-+*<>().\[\]:,]")
+TOKEN = re.compile(rf"{IDENTIFIER}|[0-9]+|&&|\|\||\+\+|==|!=|/=|<=|>=|->|[-+*<>().\[\]:,\\]")
 PRECEDENCE = {"||": 1, "&&": 2, "==": 3, "!=": 3, "/=": 3, "<": 3, "<=": 3,
               ">": 3, ">=": 3, "++": 4, "+": 5, "-": 5, "*": 6}
 
@@ -155,6 +166,12 @@ class ExpressionParser:
                 self.take(")")
         elif token == "-":
             left = Expr("negate", children=(self.parse(7),))
+        elif token == "\\":
+            parameter = self.take()
+            if not re.fullmatch(IDENTIFIER, parameter):
+                raise self.line.error("expected a lambda parameter")
+            self.take("->")
+            left = Expr("lambda", parameter, (self.parse(),))
         elif re.fullmatch(IDENTIFIER, token):
             left = Expr("name", token)
         elif token.isdecimal():

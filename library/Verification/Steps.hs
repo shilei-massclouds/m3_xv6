@@ -1,6 +1,6 @@
 module Verification.Steps
     ( Cursor(..), RunState(..), Notification(..), Value(..), Frame(..), Machine(..), Step(..), Progress(..)
-    , defaultMaxSteps, start, bind, get, completedLocal, asInt, asString, asBool, asID, asTuple
+    , defaultMaxSteps, start, bind, get, completedLocal, asInt, asString, asBool, asID, asTuple, asRef, asMaybeRef
     , advance, runProgram, wake
     ) where
 
@@ -18,6 +18,7 @@ data RunState = Running | BusyCheck deriving (Eq, Show)
 data Notification = Quiet | Broadcast deriving (Eq, Show)
 
 data Value = VInt IntToken | VString StringToken | VBool BoolToken | VID ID | VUnit | VTuple [Value]
+    | VRef IntToken | VMaybeRef (BoolToken, IntToken)
 
 data Frame = Frame
     { locals :: [(String, Value)]
@@ -96,6 +97,14 @@ asID _ = error "Expected ID"
 asTuple :: Value -> [Value]
 asTuple (VTuple values) = values
 asTuple _ = error "Expected Tuple"
+
+asRef :: Value -> IntToken
+asRef (VRef value) = value
+asRef _ = error "Expected Ref"
+
+asMaybeRef :: Value -> (BoolToken, IntToken)
+asMaybeRef (VMaybeRef value) = value
+asMaybeRef _ = error "Expected MaybeRef"
 
 advance :: Int -> Int -> [Step shared] -> Machine -> Paths (Progress shared)
 advance limit otherSteps program machine = case cursor machine of
