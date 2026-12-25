@@ -285,6 +285,12 @@ def element_size(model):
     return None
 
 
+def uses_global(spec):
+    return any(re.search(r"\bglobal\b", line.text)
+               for section in spec.methods
+               for line in section.body)
+
+
 def member_type(prop, models):
     if prop.is_array:
         element = models.get(prop.type_name)
@@ -431,47 +437,68 @@ def union_source(name, variants):
     return header + "\n".join(body) + "\n"
 
 
-def object_source(spec, models, points, processes=(), shared=None, atomic_types=None, current_locals=None):
+def object_source(spec, models, points, processes=(), shared=None, atomic_types=None, current_locals=None,
+                  self_path=(), root_model=None):
     compiler = Compiler(spec, models, points, parse_method_body, Conditional, processes,
-                        shared.name if shared else None, atomic_types, current_locals)
+                        shared.name if shared else None, atomic_types, current_locals,
+                        self_path=self_path, root_model=root_model)
     code = compiler.build()
+    receiver_type_name = f"{root_model.name}.{root_model.name}" if root_model is not None else spec.name
+    program_ref = f"{root_model.name}.program" if root_model is not None else "program"
     methods = []
     names = []
     for (path, name), (method, label) in compiler.methods.items():
-        if path:
+        if path != self_path:
             continue
         names.append(name)
         args = [f"arg_{name}" for name, _ in method.params]
         types = [haskell_type(kind, method.section.header) for _, kind in method.params]
         result = haskell_type(method.result, method.section.header)
-        input_type = f"({', '.join([spec.name, *types])})" if types else spec.name
+        input_type = f"({', '.join([receiver_type_name, *types])})" if types else receiver_type_name
         pattern = f"({', '.join(['receiver', *args])})" if args else "receiver"
         bindings = ', '.join(f'({json.dumps("arg_" + name)}, {VALUES[kind][0]} arg_{name})'
                              for name, kind in method.params)
         unwrap = unwrap_result(method.result)
         returned = "returnedValue" if method.result != "Unit" else "_"
-        methods.append(f"{name} :: {input_type} -> Paths ({spec.name}, {result})\n"
+        methods.append(f"{name} :: {input_type} -> Paths ({receiver_type_name}, {result})\n"
                        f"{name} {pattern} = do\n"
-                       f"    (updated, {returned}) <- runProgram defaultMaxSteps program receiver (start {compiler.labels[label]} [{bindings}])\n"
+                       f"    (updated, {returned}) <- runProgram defaultMaxSteps {program_ref} receiver (start {compiler.labels[label]} [{bindings}])\n"
                        f"    pure (updated, {unwrap})\n")
     if set(names) & {"program", f"new{spec.name}"}:
         raise SpecError(f"{spec.name}: method name conflicts with generated code")
-    imported_models = ({model.name for model in compiler.receivers.values()}
-                       | {model.name for model in compiler.list_models.values()}
+
+    def in_subtree(path, root_path):
+        if not root_path:
+            return True
+        return path == root_path or (len(path) > len(root_path) and path[:len(root_path)] == root_path)
+
+    imported_models = ({model.name for path, model in compiler.receivers.items() if in_subtree(path, self_path)}
+                       | {model.name for path, model in compiler.list_models.items() if in_subtree(path, self_path)}
                        | compiler.union_refs)
+    if root_model is not None:
+        imported_models.add(root_model.name)
     imports = sorted(imported_models - {spec.name})
+    import_lines = "".join(
+        (f"import {{-# SOURCE #-}} qualified {name}\n"
+         if root_model is not None and name == root_model.name else f"import qualified {name}\n")
+        for name in imports)
     members = ["id :: ID"] + [f"{prop.name} :: {member_type(prop, models)}" for prop in spec.props]
     initializers, assignments = initialized_props(spec.props, models)
     fields_text = ", ".join(["id = identity", *assignments])
-    exports = ", ".join([f"{spec.name}(..)", f"new{spec.name}", "program", *(f"{spec.name}.{name}" for name in names)])
+    exported = [f"{spec.name}(..)", f"new{spec.name}", *(f"{spec.name}.{name}" for name in names)]
+    program_block = ""
+    if root_model is None:
+        exported.insert(2, "program")
+        program_block = f"program :: [Step {spec.name}]\nprogram =\n    {code}\n\n"
+    exports = ", ".join(exported)
     control_import = ""
     return (f"{{-# LANGUAGE OverloadedRecordDot #-}}\n\nmodule {spec.name} ({exports}) where\n\n{IMPORTS}\n"
-            + "".join(f"import qualified {name}\n" for name in imports)
+            + import_lines
             + control_import
             + "import Verification.Paths (Paths)\nimport Verification.Steps\n\n"
             + f"{record(spec.name, members)}\n\nnew{spec.name} :: Proof {spec.name}\nnew{spec.name} = do\n"
             + f"    identity <- newID\n{initializers}    pure {spec.name} {{{fields_text}}}\n\n"
-            + f"program :: [Step {spec.name}]\nprogram =\n    {code}\n\n"
+            + program_block
             + "\n".join(methods)), compiler.entry_points
 
 
@@ -531,7 +558,8 @@ def scheduled_targets(line, keyword, slots, local=False):
     return result
 
 
-def main_body(section, processes, slots, shared, shared_model, models, local=False):
+def main_body(section, processes, slots, shared, shared_model, models, local=False, root_compiled=()):
+    root_compiled = set(root_compiled)
     process_locals = {name: {prop.name for prop in spec.props} for name, spec in processes.items()}
     called_types = set()
     version = 0
@@ -587,7 +615,8 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
         if destination is not None and method.result == "Unit":
             raise line.error("a void method does not return a value")
         current = bindings["global"]
-        parameters = [receiver_expression(current, receiver_path),
+        call_path = receiver_path[:1] if receiver_model.name in root_compiled else receiver_path
+        parameters = [receiver_expression(current, call_path),
                       *(render(arg, line, bindings, process_locals) for arg in args)]
         argument = f"({', '.join(parameters)})" if args else parameters[0]
         version += 1
@@ -595,7 +624,7 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
         updated = f"_global{version}"
         module = "SharedObject" if receiver_model.name == shared.type_name else receiver_model.name
         body.append(f"    ({receiver}, {destination or '_'}) <- {module}.{method.name} {argument}")
-        body.append(f"    let {updated} = {update_expression(current, receiver_path, receiver)}")
+        body.append(f"    let {updated} = {update_expression(current, call_path, receiver)}")
         bindings["global"] = updated
         called_types.add(receiver_model.name)
 
@@ -846,7 +875,7 @@ def validate_process_locals(processes, path):
                             f"{baseline.name} and {spec.name} differ")
 
 
-def main_source(path, globals_, scenarios, models, template, replay_object):
+def main_source(path, globals_, scenarios, models, template, replay_object, root_compiled=()):
     for field in globals_:
         if field.type_name not in models:
             raise field.line.error(f"unknown model: {field.type_name}")
@@ -869,7 +898,7 @@ def main_source(path, globals_, scenarios, models, template, replay_object):
     scene_bodies, called_types, trace_slots = [], set(), set(slots.values())
     for name, section in scenarios:
         body, calls, local_processes = main_body(section, processes, slots, shared_field,
-                                                models[shared_field.type_name], models, local)
+                                                models[shared_field.type_name], models, local, root_compiled)
         scene_bodies.append((name, body))
         called_types.update(calls)
         process_types.update(spec.name for spec in local_processes.values())
@@ -1135,8 +1164,21 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
     unions = {name: spec.variants for name, spec in models.items() if spec.variants is not None}
     for name, variants in unions.items():
         register_union_type(name, variants)
+    root_compiled = set()
+    paths_by_model = {}
+    if root_name is not None:
+        paths_by_model = model_paths(models, root_name)
+        for name, spec in models.items():
+            if name == root_name or spec.entry is not None or name in string_types or name in unions:
+                continue
+            if not uses_global(spec):
+                continue
+            paths = paths_by_model.get(name, [])
+            if len(paths) != 1:
+                raise SpecError(f"{name}: global access requires a unique path from the root {root_name}")
+            root_compiled.add(name)
     template = Template((template_dir / "Main.hs.in").read_text(encoding="utf-8"))
-    main, shared, processes = main_source(entry, globals_, scenarios, models, template, source_dir)
+    main, shared, processes = main_source(entry, globals_, scenarios, models, template, source_dir, root_compiled)
     points = {line: number for number, line in enumerate(
         (line for spec in models.values() for method in [*spec.methods, *([spec.entry] if spec.entry else [])] for line in method.body
          if re.fullmatch(r"IF\s+(.+):", line.text)), 1)}
@@ -1144,11 +1186,16 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
     entry_points = {}
     current_locals = ({prop.name: normalize_type(prop.type_name) for prop in processes[0].props}
                       if processes else {})
+    root_model = models[root_name] if root_name is not None else None
     for name, spec in models.items():
         if spec.entry is None and name not in string_types and name not in unions:
-            outputs[name], entries = object_source(spec, models, points,
-                                                   processes if name == shared.type_name else (), shared,
-                                                   atomic_types, current_locals)
+            is_root = name == shared.type_name
+            is_root_compiled = name in root_compiled
+            procs = processes if (is_root or is_root_compiled) else ()
+            self_path = paths_by_model.get(name, [()])[0] if is_root_compiled else ()
+            outputs[name], entries = object_source(spec, models, points, procs, shared,
+                                                   atomic_types, current_locals,
+                                                   self_path=self_path, root_model=root_model if is_root_compiled else None)
             entry_points.update(entries)
     for name, variants in unions.items():
         outputs[name] = union_source(name, variants)
@@ -1156,6 +1203,14 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
         outputs[process.name] = process_source(process, shared, models, entry_points[process.name])
     outputs["Main"] = main
     output_dir.mkdir(parents=True, exist_ok=True)
+    if root_compiled:
+        boot_path = output_dir / f"{root_name}.hs-boot"
+        boot_path.write_text(
+            f"module {root_name} where\n\n"
+            f"import Verification.Steps (Step)\n\n"
+            f"data {root_name}\n\n"
+            f"program :: [Step {root_name}]\n", encoding="utf-8")
+        print(boot_path)
     for name, body in outputs.items():
         for module, alias in [("Primitives.AtomicBool", "Atomic"), ("Primitives.StringToken", "Strings"),
                               ("Primitives.Collection", "Collections")]:

@@ -127,11 +127,13 @@ def signature(section):
 
 class Compiler:
     def __init__(self, root, models, points, parse_body, conditional, processes=(), shared_name=None,
-                 atomic_types=None, current_locals=None, skip_global=False):
+                 atomic_types=None, current_locals=None, skip_global=False, self_path=(), root_model=None):
         self.root, self.models, self.points = root, models, points
         self.parse_body, self.conditional = parse_body, conditional
         self.processes, self.shared_name = processes, shared_name
         self.skip_global = skip_global
+        self.self_path = tuple(self_path)
+        self.root_model = root_model
         self.current_locals = dict(current_locals or {})
         if not self.current_locals:
             for process in processes:
@@ -148,7 +150,7 @@ class Compiler:
         self.lambda_items = {}
         self.next_label = 0
         self.next_alloc = 0
-        self.collect(root, ())
+        self.collect(root_model if root_model is not None else root, ())
 
     def element_size(self, model):
         if model is not None and getattr(model, "alias_size", None) is not None:
@@ -267,7 +269,7 @@ class Compiler:
             field, *rest = remaining
             nested = replace((*parent, field), rest) if rest else value
             model = self.receivers[parent]
-            label = field if model.name == self.root.name else f"{model.name}.{field}"
+            label = field if model.name == self.receivers[()].name else f"{model.name}.{field}"
             return f"({self.access(parent)} {{{label} = {nested}}})"
         return replace((), list(path))
 
