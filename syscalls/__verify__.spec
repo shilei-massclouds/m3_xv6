@@ -4,7 +4,7 @@ atomic:
     AtomicBool.*
 
 globals:
-    file_table: FileTable = newFileTable()
+    kernel: Kernel = newKernel()
 
 scenario:
-    basic
+    namei
