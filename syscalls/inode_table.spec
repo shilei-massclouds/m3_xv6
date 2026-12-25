@@ -7,13 +7,19 @@ props:
 refs:
     InodeRef: ListItemRef<Inode, self.inodes, Int>
 
-lookup(inum: Int) -> InodeRef:
+iget(inum: Int) -> InodeRef:
     self.lock.acquire()
-    let maybe_ref = self.inodes.find(\ip -> ip.inum == inum)
-    IF Just(ref) == maybe_ref:
+    let cached = self.inodes.find(\ip -> ip.refcnt > 0 && ip.inum == inum)
+    IF Just(ref) == cached:
         let refcnt = ref.refcnt
         ref.refcnt = refcnt + 1
         self.lock.release()
         RETURN ref
-    self.lock.release()
-    RETURN NullRef
+    let free = self.inodes.find(\ip -> ip.refcnt == 0)
+    IF Just(ref) == free:
+        ref.inum = inum
+        ref.refcnt = 1
+        ref.valid = False
+        self.lock.release()
+        RETURN ref
+    ensures(False)
