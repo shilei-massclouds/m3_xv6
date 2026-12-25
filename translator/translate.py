@@ -210,6 +210,8 @@ def render(expr, line, bindings, process_locals=None):
 
     kind, value, terms = expr.kind, expr.value, expr.children
     if kind == "name":
+        if value == "NullRef":
+            return "(-1)"
         if value in {"True", "False"}:
             return f"(Atomic.boolean {value})"
         if value not in bindings:

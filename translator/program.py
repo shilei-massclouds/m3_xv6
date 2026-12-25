@@ -20,6 +20,8 @@ STRING_TYPES = {}
 VALUE_CONSTRUCTORS = {"Int": "VInt <$> newIntToken", "String": "VString <$> Strings.newStringToken"}
 # Sum types: name -> tuple of variant type names (declaration order = variant index).
 UNION_TYPES = {}
+# Internal marker for the null reference literal, shared across all ref types.
+VALUES["_NullRef"] = ("VRef", "asRef")
 
 
 def register_string_type(name, size):
@@ -324,8 +326,9 @@ class Compiler:
     def ref_field_code(self, base_token, key, field, line, reads):
         info, list_path, prop, token = self.ref_field(base_token, field, line)
         index_code = f"({VALUES[base_token][1]} (get {quoted(key)} frame))"
+        refined = f"(Prelude.fst (refineBy (>= 0) {index_code}))"
         getter = f"(\\item -> item.{field})"
-        code = f"(Collections.selectAt {index_code} (map {getter} {self.access(list_path)}))"
+        code = f"(Collections.selectAt {refined} (map {getter} {self.access(list_path)}))"
         reads.append(list_path)
         return token, code
 
@@ -343,6 +346,8 @@ class Compiler:
         if kind == "name":
             if value == "current":
                 raise line.error("current is only valid as a process local field (current.<field>)")
+            if value == "NullRef":
+                return "_NullRef", "(-1)"
             if value in {"True", "False"}:
                 return "Bool", f"(Atomic.boolean {value})"
             if value in env:
@@ -394,6 +399,10 @@ class Compiler:
         if kind == "binary":
             left_type, left = sub(terms[0])
             right_type, right = sub(terms[1])
+            if left_type == "_NullRef":
+                left_type = right_type
+            if right_type == "_NullRef":
+                right_type = left_type
             expect(right_type, left_type)
             if value in {"==", "!=", "/=", "<", "<=", ">", ">="}:
                 if value in {"<", "<=", ">", ">="}:
@@ -602,9 +611,10 @@ class Compiler:
         if token != expected:
             raise line.error(f"expected {expected} for reference field {field}, got {token}")
         index_code = f"({VALUES[base_token][1]} (get {quoted(key)} frame))"
+        refined = f"(Prelude.fst (refineBy (>= 0) {index_code}))"
         getter = f"(\\item -> item.{field})"
         setter = f"(\\value item -> item {{{info.target}.{field} = value}})"
-        updated = (f"(Collections.updateFieldAt {index_code} {getter} {setter} "
+        updated = (f"(Collections.updateFieldAt {refined} {getter} {setter} "
                    f"{value_code} {self.access(list_path)})")
         self.shared(line, "write-" + ".".join((*list_path, field)),
                     f"({self.update(list_path, updated)}, frame)")
@@ -681,6 +691,8 @@ class Compiler:
                     token, code = self.compile_value(expression(line, source), env, receiver, line, reads)
                     if len(reads) > 1:
                         raise line.error("read each shared field into a local on a separate line")
+                    if token == "_NullRef":
+                        token = result_type
                     if token != result_type:
                         raise line.error(f"expected RETURN {result_type}, got {token}")
                     if reads:

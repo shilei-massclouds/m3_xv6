@@ -1,5 +1,10 @@
 
 props:
+    inum: Int = 0
+    refcnt: Int = 0
+    valid: Bool = False
+    itype: Int = 0
+    nlink: Int = 0
     content: String = newString()
     lock: SpinLock = newSpinLock()
 
