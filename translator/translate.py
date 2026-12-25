@@ -11,8 +11,8 @@ from string import Template
 
 from syntax import Expr, IDENTIFIER, Line, Section, SpecError, expression, sections, spec_imports
 from program import (Compiler, TYPES, VALUES, signature, register_string_type, register_ref_type,
-                     register_union_type, normalize_type, local_model_leaves, STRING_TYPES, REF_TYPES,
-                     UNION_TYPES)
+                     register_union_type, register_value_object, normalize_type, local_model_leaves,
+                     STRING_TYPES, REF_TYPES, UNION_TYPES, VALUE_OBJECTS)
 
 
 CONSTRUCTORS = {"newInt": ("newIntToken", 0), "newIntAtLeast": ("newIntTokenAtLeast", 1),
@@ -721,11 +721,12 @@ def union_source(name, variants):
 
 
 def object_source(spec, models, points, processes=(), shared=None, atomic_types=None, current_locals=None,
-                  self_path=(), root_model=None, local_only=False):
+                  self_path=(), root_model=None, local_only=False, collect_value_objects=False):
     compiler = Compiler(spec, models, points, parse_method_body, Conditional,
                         () if local_only else processes,
                         shared.name if shared else None, atomic_types, current_locals,
-                        self_path=self_path, root_model=root_model)
+                        self_path=self_path, root_model=root_model,
+                        collect_value_objects=collect_value_objects)
     code = "" if local_only else compiler.build()
     receiver_type_name = f"{root_model.name}.{root_model.name}" if root_model is not None else spec.name
     program_ref = f"{root_model.name}.program" if root_model is not None else "program"
@@ -757,7 +758,8 @@ def object_source(spec, models, points, processes=(), shared=None, atomic_types=
         return path == root_path or (len(path) > len(root_path) and path[:len(root_path)] == root_path)
 
     imported_models = ({model.name for path, model in compiler.receivers.items()
-                        if in_subtree(path, self_path) and not (path and path[0] == "current")}
+                        if in_subtree(path, self_path)
+                        and not (path and path[0] in {"current", "$value"})}
                        | {model.name for path, model in compiler.list_models.items() if in_subtree(path, self_path)}
                        | compiler.union_refs)
     if root_model is not None:
@@ -1697,6 +1699,9 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
     for spec in models.values():
         for section in [*spec.methods, *([spec.entry] if spec.entry else [])]:
             requested.update(signature_type_names(section))
+            for line in section.body:
+                for match in re.finditer(r"\bnew([A-Z][A-Za-z0-9_]*)\s*\(", line.text):
+                    requested.add(match.group(1))
     renamed = {}
     for name, spec in models.items():
         spellings = {kind for kind in requested if kind.casefold() == name.casefold()}
@@ -1719,8 +1724,21 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
     root_name = root_candidates[0] if len(root_candidates) == 1 else None
     register_refs(models, root_name)
     atomic_types = atomic_registry(atomic_lines, models)
+    value_constructors = set()
+    for spec in models.values():
+        for section in [*spec.methods, *([spec.entry] if spec.entry else [])]:
+            for line in section.body:
+                for match in re.finditer(r"\bnew([A-Z][A-Za-z0-9_]*)\s*\(", line.text):
+                    name = match.group(1)
+                    if (name in models and models[name].entry is None
+                            and models[name].alias_size is None and models[name].variants is None):
+                        value_constructors.add(name)
     needed = {field.type_name for field in globals_} | local_types
     todo = list(needed)
+    for name in value_constructors:
+        if name not in needed:
+            needed.add(name)
+            todo.append(name)
     while todo:
         name = todo.pop()
         if name not in models:
@@ -1744,13 +1762,21 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
     root_compiled = set()
     paths_by_model = {}
     shared_reachable = shared_reachable_models(models, root_name)
+    value_objects = {name for name in value_constructors
+                     if name in models and name not in string_types
+                     and name not in unions and name not in shared_reachable}
+    for name in value_objects:
+        register_value_object(name, [(prop.name, normalize_type(prop.type_name))
+                                     for prop in models[name].props])
     local_only_models = {name for name, spec in models.items()
                          if spec.entry is None and name not in string_types
-                         and name not in unions and name not in shared_reachable}
+                         and name not in unions and name not in shared_reachable
+                         and name not in value_objects}
     if root_name is not None:
         paths_by_model = model_paths(models, root_name)
         for name, spec in models.items():
-            if name == root_name or spec.entry is not None or name in string_types or name in unions:
+            if (name == root_name or spec.entry is not None or name in string_types
+                    or name in unions or name in value_objects):
                 continue
             if name in local_only_models or not uses_global(spec):
                 continue
@@ -1769,16 +1795,19 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
                       if processes else {})
     root_model = models[root_name] if root_name is not None else None
     for name, spec in models.items():
-        if spec.entry is None and name not in string_types and name not in unions:
+        if spec.entry is None and name not in string_types and name not in unions and name not in value_objects:
             is_root = name == shared.type_name
             is_root_compiled = name in root_compiled
             is_local_only = name in local_only_models
             procs = processes if (is_root or is_root_compiled) else ()
             self_path = paths_by_model.get(name, [()])[0] if is_root_compiled else ()
             outputs[name], entries = object_source(spec, models, points, procs, shared,
-                                                   atomic_types, current_locals,
-                                                   self_path=self_path, root_model=root_model if is_root_compiled else None,
-                                                   local_only=is_local_only)
+                                                   atomic_types,
+                                                   current_locals if (is_root or is_root_compiled) else {},
+                                                   self_path=self_path,
+                                                   root_model=root_model if is_root_compiled else None,
+                                                   local_only=is_local_only,
+                                                   collect_value_objects=(is_root or is_root_compiled))
             entry_points.update(entries)
     for name, variants in unions.items():
         outputs[name] = union_source(name, variants)

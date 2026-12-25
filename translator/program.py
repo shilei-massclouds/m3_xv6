@@ -20,6 +20,10 @@ STRING_TYPES = {}
 VALUE_CONSTRUCTORS = {"Int": "VInt <$> newIntToken", "String": "VString <$> Strings.newStringToken"}
 # Sum types: name -> tuple of variant type names (declaration order = variant index).
 UNION_TYPES = {}
+# Value objects: a model created via new<Type>(...) inside a method body and
+# whose methods are called on a local (x.method()). name -> field names in
+# declaration order. Represented as a VTuple of field values; no id.
+VALUE_OBJECTS = {}
 # Internal marker for the null reference literal, shared across all ref types.
 VALUES["_NullRef"] = ("VRef", "asRef")
 
@@ -32,6 +36,11 @@ def register_string_type(name, size):
 def register_union_type(name, variants):
     UNION_TYPES[name] = variants
     TYPES[name] = "Value"
+    VALUES[name] = ("Prelude.id", "Prelude.id")
+
+
+def register_value_object(name, fields):
+    VALUE_OBJECTS[name] = tuple(fields)
     VALUES[name] = ("Prelude.id", "Prelude.id")
 
 
@@ -69,7 +78,7 @@ def normalize_type(token):
 
 
 def is_value_type(name):
-    return name in VALUES or name in STRING_TYPES
+    return name in VALUES or name in STRING_TYPES or name in VALUE_OBJECTS
 
 
 def is_object_model(name, models):
@@ -186,7 +195,8 @@ def signature(section):
 
 class Compiler:
     def __init__(self, root, models, points, parse_body, conditional, processes=(), shared_name=None,
-                 atomic_types=None, current_locals=None, skip_global=False, self_path=(), root_model=None):
+                 atomic_types=None, current_locals=None, skip_global=False, self_path=(), root_model=None,
+                 collect_value_objects=False):
         self.root, self.models, self.points = root, models, points
         self.parse_body, self.conditional = parse_body, conditional
         self.processes, self.shared_name = processes, shared_name
@@ -212,6 +222,8 @@ class Compiler:
         self.next_alloc = 0
         self.collect(root_model if root_model is not None else root, ())
         self.collect_process_locals()
+        if collect_value_objects:
+            self.collect_value_objects()
 
     def element_size(self, model):
         if model is not None and getattr(model, "alias_size", None) is not None:
@@ -283,6 +295,20 @@ class Compiler:
                 if child.name in chain:
                     continue
                 self.collect_local(child, (*path, prop.name), chain)
+
+    def collect_value_objects(self):
+        for name in VALUE_OBJECTS:
+            model = self.models.get(name)
+            if model is None:
+                continue
+            path = ("$value", name)
+            self.receivers[path] = model
+            for section in model.methods:
+                method = signature(section)
+                key = (path, method.name)
+                if key in self.methods:
+                    raise section.header.error(f"duplicate method: {method.name}")
+                self.methods[key] = (method, self.label())
 
     def label(self):
         self.next_label += 1
@@ -375,6 +401,26 @@ class Compiler:
             return f"(get {key} frame)"
         return f"({VALUES[token][1]} (get {key} frame))"
 
+    def is_value_path(self, path):
+        return bool(path) and path[0] == "$value"
+
+    def value_field(self, path, line):
+        name = path[1]
+        fields = VALUE_OBJECTS.get(name)
+        if fields is None:
+            raise line.error(f"not a value object: {name}")
+        for index, (field, token) in enumerate(fields):
+            if field == path[-1]:
+                return index, token
+        raise line.error(f"unknown {name} field: {path[-1]}")
+
+    def value_read(self, path, token, line):
+        index, _ = self.value_field(path, line)
+        element = f"(asTuple (get \"self\" frame) !! {index})"
+        if token in UNION_TYPES:
+            return element
+        return f"({VALUES[token][1]} {element})"
+
     def update(self, path, value):
         def replace(parent, remaining):
             field, *rest = remaining
@@ -465,7 +511,7 @@ class Compiler:
                 return "Bool", f"(Atomic.boolean {value})"
             if value in env:
                 token, key = env[value]
-                if token in UNION_TYPES:
+                if token in UNION_TYPES or token in VALUE_OBJECTS:
                     return token, f"(get {quoted(key)} frame)"
                 return token, f"({VALUES[token][1]} (get {quoted(key)} frame))"
             raise line.error(f"unknown local: {value}")
@@ -497,6 +543,8 @@ class Compiler:
                 raise line.error("read primitive fields into locals; objects remain shared receivers")
             if self.is_local_path(path):
                 return token, self.local_read(path, token)
+            if self.is_value_path(path):
+                return token, self.value_read(path, token, line)
             reads.append(path)
             return token, self.access(path)
         if kind == "index":
@@ -597,9 +645,18 @@ class Compiler:
             return union_name, f"(VSum {index} ({self.pack(arg_token, arg_code)}))"
         if expr.kind == "call" and expr.children[0].kind == "name":
             callee = expr.children[0].value
-            if callee.startswith("new") and len(expr.children) == 1:
+            if callee.startswith("new"):
                 type_name = callee[3:]
-                if type_name in VALUE_CONSTRUCTORS:
+                if type_name in VALUE_OBJECTS:
+                    fields = VALUE_OBJECTS[type_name]
+                    if len(expr.children) - 1 != len(fields):
+                        raise line.error(f"new{type_name} expects {len(fields)} arguments")
+                    compiled = [self.compile_value(arg, env, receiver, line, reads) for arg in expr.children[1:]]
+                    for (arg_token, _), (_, expected) in zip(compiled, fields):
+                        if arg_token != expected:
+                            raise line.error(f"new{type_name} expects {expected} arguments")
+                    return type_name, f"(VTuple [{', '.join(self.pack(t, c) for t, c in compiled)}])"
+                if len(expr.children) == 1 and type_name in VALUE_CONSTRUCTORS:
                     self.next_alloc += 1
                     key = f"alloc_{type_name}_{self.next_alloc}"
                     self.emit(f"Alloc {quoted(key)} ({VALUE_CONSTRUCTORS[type_name]})")
@@ -609,7 +666,7 @@ class Compiler:
     def pack(self, token, code):
         if isinstance(token, tuple):
             return code
-        if token in UNION_TYPES:
+        if token in UNION_TYPES or token in VALUE_OBJECTS:
             return code
         return "VUnit" if token == "Unit" else f"({VALUES[token][0]} {code})"
 
@@ -681,6 +738,12 @@ class Compiler:
             raise line.error("expected a method call")
         callee, *args = expr.children
         if callee.kind == "field":
+            base = callee.children[0]
+            if base.kind == "name" and base.value in env:
+                base_token, base_key = env[base.value]
+                if base_token in VALUE_OBJECTS:
+                    return self.value_call(base_token, base_key, callee.value, args,
+                                           env, receiver, line, destination)
             target = self.object_path(callee.children[0], receiver, line)
             name = callee.value
         else:
@@ -727,6 +790,25 @@ class Compiler:
             trace = quoted(f"{line.path.name}:{line.number}:atomic-{name}")
             operation = f"Atomic{operation} {trace}"
         instruction = f"{operation} {label} [{arguments}]"
+        instruction += f" (Just {quoted(destination)})" if destination else " Nothing"
+        self.emit(instruction)
+        return method.result
+
+    def value_call(self, obj_name, base_key, name, args, env, receiver, line, destination):
+        path = ("$value", obj_name)
+        if (path, name) not in self.methods:
+            raise line.error(f"unknown method: {obj_name}.{name}")
+        method, label = self.methods[path, name]
+        values = [self.expression(arg, env, receiver, line)[:2] for arg in args]
+        if [token for token, _ in values] != [token for _, token in method.params]:
+            raise line.error(f"arguments do not match {name}({', '.join(token for _, token in method.params)})")
+        if destination and method.result == "Unit":
+            raise line.error("a void method does not return a value")
+        self_arg = f"({quoted('self')}, {local_function('get ' + quoted(base_key) + ' frame')})"
+        arguments = ", ".join([self_arg] + [
+            f"({quoted('arg_' + pname)}, {local_function(self.pack(token, code))})"
+            for (pname, _), (token, code) in zip(method.params, values)])
+        instruction = f"Call {label} [{arguments}]"
         instruction += f" (Just {quoted(destination)})" if destination else " Nothing"
         self.emit(instruction)
         return method.result

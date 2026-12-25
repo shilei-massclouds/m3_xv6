@@ -7,4 +7,4 @@ globals:
     kernel: Kernel = newKernel()
 
 scenario:
-    namei
+    sys_open

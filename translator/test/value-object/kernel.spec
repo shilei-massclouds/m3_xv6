@@ -1,0 +1,2 @@
+props:
+    flag: Int = newInt()

@@ -12,7 +12,6 @@ sys_open() -> Int:
     let inode_ref = namei.go()
 
     let file_ref = global.file_table.alloc()
-    let fd = local.ofiles.alloc(file_ref)
-
-    file_ref.setup(inode_ref)
-    RETURN fd
+    IF file_ref /= NullRef:
+        RETURN omode
+    RETURN -1

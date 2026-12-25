@@ -1,7 +1,6 @@
 import "file_table.spec"
 import "inode_table.spec"
 import "dentry.spec"
-import "namei.spec"
 
 props:
     file_table: FileTable = newFileTable()
@@ -12,7 +11,6 @@ props:
         newDentry(newString(), 4),
         newDentry(newString(), 5)
     ])
-    namei: NameI = newNameI()
 
 refs:
     DentryRef: ListItemRef<Dentry, self.root_dirents, Int>

@@ -56,6 +56,15 @@ test-suite model-local-tests
     default-language: Haskell2010
     ghc-options: -Wall -main-is ModelLocalSpec
 
+test-suite value-object-tests
+    type: exitcode-stdio-1.0
+    hs-source-dirs: translator/test, build/translator-test/value-object
+    main-is: ValueObjectSpec.hs
+    other-modules: Main, Kernel, Worker
+    build-depends: base >= 4.16 && < 5, directory >= 1.3 && < 1.4, m3-xv6-proof
+    default-language: Haskell2010
+    ghc-options: -Wall -main-is ValueObjectSpec
+
 test-suite library-tests
     type: exitcode-stdio-1.0
     hs-source-dirs: library/test
