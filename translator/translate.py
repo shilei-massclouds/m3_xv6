@@ -11,7 +11,8 @@ from string import Template
 
 from syntax import Expr, IDENTIFIER, Line, Section, SpecError, expression, sections, spec_imports
 from program import (Compiler, TYPES, VALUES, signature, register_string_type, register_ref_type,
-                     register_union_type, normalize_type, STRING_TYPES, REF_TYPES, UNION_TYPES)
+                     register_union_type, normalize_type, local_model_leaves, STRING_TYPES, REF_TYPES,
+                     UNION_TYPES)
 
 
 CONSTRUCTORS = {"newInt": ("newIntToken", 0), "newIntAtLeast": ("newIntTokenAtLeast", 1),
@@ -446,7 +447,7 @@ class InitializerCompiler:
                         arg_codes.append(arg_code)
                     action = f"{model.name}.new{model.name}"
                     if arg_codes:
-                        action += " " + " ".join(arg_codes)
+                        action = f"{model.name}.new{model.name}With " + " ".join(arg_codes)
                     return self.action(name, action, model.name)
             raise line.error("unsupported constructor argument expression")
         raise line.error("unsupported constructor argument expression")
@@ -477,6 +478,34 @@ def element_size(model):
     if model is not None and model.alias_size is not None:
         return model.alias_size
     return None
+
+
+def local_model_for_prop(prop, models):
+    if prop.is_array:
+        return None
+    if prop.type_name in STRING_TYPES or prop.type_name in UNION_TYPES or prop.type_name in TYPES:
+        return None
+    model = models.get(prop.type_name)
+    if (model is not None and model.entry is None and model.alias_size is None
+            and model.variants is None):
+        return model
+    return None
+
+
+def process_local_info(prop, models):
+    if prop.is_array:
+        raise prop.line.error("process locals cannot be lists")
+    model = local_model_for_prop(prop, models)
+    if model is not None:
+        return model.name, model, local_model_leaves(model, models)
+    raw = models.get(prop.type_name)
+    if (raw is not None and raw.entry is not None and raw.alias_size is None
+            and raw.variants is None):
+        raise prop.line.error("process locals cannot be process models")
+    token = normalize_type(prop.type_name)
+    if token == "Unit" or token not in VALUES:
+        raise prop.line.error("process locals must be primitive values or object models")
+    return token, None, None
 
 
 def uses_global(spec):
@@ -692,16 +721,17 @@ def union_source(name, variants):
 
 
 def object_source(spec, models, points, processes=(), shared=None, atomic_types=None, current_locals=None,
-                  self_path=(), root_model=None):
-    compiler = Compiler(spec, models, points, parse_method_body, Conditional, processes,
+                  self_path=(), root_model=None, local_only=False):
+    compiler = Compiler(spec, models, points, parse_method_body, Conditional,
+                        () if local_only else processes,
                         shared.name if shared else None, atomic_types, current_locals,
                         self_path=self_path, root_model=root_model)
-    code = compiler.build()
+    code = "" if local_only else compiler.build()
     receiver_type_name = f"{root_model.name}.{root_model.name}" if root_model is not None else spec.name
     program_ref = f"{root_model.name}.program" if root_model is not None else "program"
     methods = []
     names = []
-    for (path, name), (method, label) in compiler.methods.items():
+    for (path, name), (method, label) in ([] if local_only else compiler.methods.items()):
         if path != self_path:
             continue
         names.append(name)
@@ -726,7 +756,8 @@ def object_source(spec, models, points, processes=(), shared=None, atomic_types=
             return True
         return path == root_path or (len(path) > len(root_path) and path[:len(root_path)] == root_path)
 
-    imported_models = ({model.name for path, model in compiler.receivers.items() if in_subtree(path, self_path)}
+    imported_models = ({model.name for path, model in compiler.receivers.items()
+                        if in_subtree(path, self_path) and not (path and path[0] == "current")}
                        | {model.name for path, model in compiler.list_models.items() if in_subtree(path, self_path)}
                        | compiler.union_refs)
     if root_model is not None:
@@ -755,10 +786,11 @@ def object_source(spec, models, points, processes=(), shared=None, atomic_types=
     if spec.props:
         exported.append(with_name)
     program_block = ""
-    if root_model is None:
+    if not local_only and root_model is None:
         exported.append("program")
         program_block = f"program :: [Step {spec.name}]\nprogram =\n    {code}\n\n"
-    exported.extend(f"{spec.name}.{name}" for name in names)
+    if not local_only:
+        exported.extend(f"{spec.name}.{name}" for name in names)
     exports = ", ".join(exported)
     control_import = ""
     return (f"{{-# LANGUAGE OverloadedRecordDot #-}}\n\nmodule {spec.name} ({exports}) where\n\n{IMPORTS}\n"
@@ -774,20 +806,91 @@ def object_source(spec, models, points, processes=(), shared=None, atomic_types=
 
 def process_source(spec, shared, models, entry_point):
     props = spec.props
-    types = {prop.name: normalize_type(prop.type_name) for prop in props}
+    types = {}
+    model_locals = {}
     for prop in props:
-        if prop.type_name == "Unit" or types[prop.name] not in VALUES:
-            raise prop.line.error("process locals must be primitive values")
+        token, model, leaves = process_local_info(prop, models)
+        types[prop.name] = token
+        if model is not None:
+            model_locals[prop.name] = (model, leaves)
     members = [f"{prop.name} :: {haskell_type(types[prop.name], prop.line)}" for prop in props]
     local = record("Local", members) if members else "data Local = Local"
     initializers, assignments = initialized_props(props, models)
     initial_local = f"Local {{{', '.join(assignments)}}}" if assignments else "Local"
-    bindings = ", ".join(f'({json.dumps("current." + prop.name)}, {VALUES[types[prop.name]][0]} initial_{prop.name})'
-                         for prop in props)
-    completed_fields = ", ".join(
-        f"{prop.name} = maybe proc.locals.{prop.name} VM.{VALUES[types[prop.name]][1]} "
-        f"(VM.completedLocal {json.dumps('current.' + prop.name)} final)" for prop in props)
+
+    def packed(token, source):
+        if token in UNION_TYPES:
+            return source
+        return f"{VALUES[token][0]} {source}"
+
+    binding_items = []
+    for prop in props:
+        if prop.name in model_locals:
+            _, leaves = model_locals[prop.name]
+            for relpath, token in leaves:
+                key = ".".join(("current", prop.name, *relpath))
+                source = f"initial_{prop.name}." + ".".join(relpath)
+                binding_items.append(f"({json.dumps(key)}, {packed(token, source)})")
+        else:
+            token = types[prop.name]
+            binding_items.append(
+                f"({json.dumps('current.' + prop.name)}, {packed(token, 'initial_' + prop.name)})")
+    bindings = ", ".join(binding_items)
+
+    def unpack(token):
+        function = VALUES[token][1]
+        if function is None or function == "Prelude.id":
+            return "(\\value -> value)"
+        return f"VM.{function}"
+
+    def leaf_value(local_name, relpath, token):
+        key = ".".join(("current", local_name, *relpath))
+        source = ".".join((f"proc.locals.{local_name}", *relpath))
+        return f"maybe {source} {unpack(token)} (VM.completedLocal {json.dumps(key)} final)"
+
+    def model_value(model, local_name, relpath=()):
+        values = [leaf_value(local_name, (*relpath, "id"), "ID")]
+        for prop in model.props:
+            child = local_model_for_prop(prop, models)
+            if child is not None:
+                values.append(model_value(child, local_name, (*relpath, prop.name)))
+            else:
+                token = normalize_type(prop.type_name)
+                values.append(leaf_value(local_name, (*relpath, prop.name), token))
+        return "(" + " ".join([f"{model.name}.{model.name}",
+                               *(f"({value})" for value in values)]) + ")"
+
+    completed_items = []
+    for prop in props:
+        if prop.name in model_locals:
+            model, _ = model_locals[prop.name]
+            completed_items.append(f"{prop.name} = {model_value(model, prop.name)}")
+        else:
+            token = types[prop.name]
+            completed_items.append(f"{prop.name} = {leaf_value(prop.name, (), token)}")
+    completed_fields = ", ".join(completed_items)
     completed_locals = f", locals = Local {{{completed_fields}}}" if completed_fields else ""
+
+    imported_models = {shared.type_name}
+    for prop in props:
+        if prop.name in model_locals:
+            pending = [model_locals[prop.name][0]]
+            seen = set()
+            while pending:
+                model = pending.pop()
+                if model.name in seen:
+                    continue
+                seen.add(model.name)
+                imported_models.add(model.name)
+                for child_prop in model.props:
+                    child = local_model_for_prop(child_prop, models)
+                    if child is not None:
+                        pending.append(child)
+        else:
+            token = types[prop.name]
+            if token in UNION_TYPES:
+                imported_models.add(token)
+    imports = "".join(f"import qualified {name}\n" for name in sorted(imported_models))
     return f"""{{-# LANGUAGE DataKinds #-}}
 {{-# LANGUAGE FlexibleInstances #-}}
 {{-# LANGUAGE MultiParamTypeClasses #-}}
@@ -795,8 +898,7 @@ def process_source(spec, shared, models, entry_point):
 
 module {spec.name} (Cursor(..), Local(..), {spec.name}(..), new{spec.name}, completeProc) where
 
-import qualified {shared.type_name}
-import GHC.Records (HasField(..))
+{imports}import GHC.Records (HasField(..))
 {IMPORTS}
 import Verification.Steps (Cursor(..), {"Value(..), " if bindings else ""}start)
 import qualified Verification.Steps as VM
@@ -858,19 +960,81 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
     def resolve_main_field(expr, compiler):
         field = expr.value
         base = expr.children[0]
-        if base.kind == "name" and base.value in process_locals:
-            if field == "id":
-                return "ID", f"({compiler.bindings[base.value]}.id)"
-            if field in process_locals[base.value]:
-                return (process_locals[base.value][field],
-                        f"({compiler.bindings[base.value]}.locals.{field})")
-        if (base.kind == "field" and base.children == (Expr("name", "global"),)
-                and base.value in process_locals):
-            if field == "id":
-                return "ID", f"({compiler.bindings['global']}.{base.value}.id)"
-            if field in process_locals[base.value]:
-                return (process_locals[base.value][field],
-                        f"({compiler.bindings['global']}.{base.value}.locals.{field})")
+
+        def local_chain(node):
+            fields = []
+            current = node
+            while current.kind == "field":
+                fields.append(current.value)
+                current = current.children[0]
+            fields.reverse()
+            if current == Expr("name", "global"):
+                if fields and fields[0] in process_locals:
+                    name = fields[0]
+                    return name, f"({compiler.bindings['global']}.{name})", fields[1:]
+                return None
+            if current.kind == "name" and current.value in process_locals:
+                name = current.value
+                return name, f"({compiler.bindings[name]})", fields
+            return None
+
+        local = local_chain(expr)
+        if local is not None:
+            proc_name, base_code, chain = local
+            if not chain:
+                raise compiler.line.error(f"unsupported field access in main(): {field}")
+            if chain == ["id"]:
+                return "ID", f"({base_code}.id)"
+            prop = chain[0]
+            token = process_locals[proc_name].get(prop)
+            if token is None:
+                raise compiler.line.error(f"unknown process field: {prop}")
+            if len(chain) == 1:
+                if token in VALUES:
+                    return token, f"({base_code}.locals.{prop})"
+                raise compiler.line.error(
+                    f"main() must read a scalar field, not {proc_name}.{prop}")
+            if len(chain) == 2 and chain[1] == "len":
+                if token == "String":
+                    return "Int", f"({base_code}.locals.{prop}.len)"
+                raise compiler.line.error(
+                    f"unsupported field access in main(): {proc_name}.{'.'.join(chain)}")
+            model = models.get(token)
+            if (model is None or model.entry is not None
+                    or model.alias_size is not None or model.variants is not None):
+                raise compiler.line.error(
+                    f"unsupported field access in main(): {proc_name}.{'.'.join(chain)}")
+            path_text = f"{base_code}.locals.{prop}"
+            current_model = model
+            called_types.add(current_model.name)
+            for index, part in enumerate(chain[1:], start=1):
+                if part == "id":
+                    if index != len(chain) - 1:
+                        raise compiler.line.error(
+                            f"unsupported field access in main(): {proc_name}.{'.'.join(chain)}")
+                    return "ID", f"({path_text}.id)"
+                prop_decl = next((item for item in current_model.props if item.name == part), None)
+                if prop_decl is None or prop_decl.is_array:
+                    raise compiler.line.error(
+                        f"unknown scalar field: {proc_name}.{'.'.join(chain)}")
+                token = normalize_type(prop_decl.type_name)
+                child = models.get(prop_decl.type_name)
+                is_model = (child is not None and child.entry is None
+                            and child.alias_size is None and child.variants is None)
+                path_text += f".{part}"
+                if index == len(chain) - 1:
+                    if is_model or token not in VALUES:
+                        raise compiler.line.error(
+                            f"main() must read a scalar field, not {proc_name}.{'.'.join(chain)}")
+                    return token, f"({path_text})"
+                if is_model:
+                    current_model = child
+                    called_types.add(child.name)
+                elif token == "String" and index == len(chain) - 2 and chain[index + 1] == "len":
+                    return "Int", f"({path_text}.len)"
+                else:
+                    raise compiler.line.error(
+                        f"unsupported field access in main(): {proc_name}.{'.'.join(chain)}")
         rooted = expr
         while rooted.kind == "field":
             rooted = rooted.children[0]
@@ -902,6 +1066,7 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
                         raise compiler.line.error(
                             f"main() must read a scalar field, not global.{'.'.join(path)}")
                     model = child
+                    called_types.add(child.name)
                 else:
                     model = None
             if model is not None or token is None or token not in VALUES:
@@ -1251,11 +1416,10 @@ setShared :: {shared.type_name} -> Global -> Global
 setShared object global = global {{{shared.name} = object}}"""
 
 
-def validate_process_locals(processes, path):
+def validate_process_locals(processes, path, models):
     for spec in processes:
         for prop in spec.props:
-            if prop.type_name == "Unit" or normalize_type(prop.type_name) not in VALUES:
-                raise prop.line.error("process locals must be primitive values")
+            process_local_info(prop, models)
     if len(processes) < 2:
         return
     def declaration(spec):
@@ -1299,7 +1463,7 @@ def main_source(path, globals_, scenarios, models, template, replay_object, root
         process_types.update(spec.name for spec in local_processes.values())
         trace_slots.update(local_processes)
     active_processes = [models[name] for name in sorted(process_types)]
-    validate_process_locals(active_processes, path)
+    validate_process_locals(active_processes, path, models)
     if local:
         process_import = "".join(f"import qualified {name}\n" for name in sorted(process_types))
         scheduler = local_scheduler(shared_field)
@@ -1414,6 +1578,24 @@ def signature_type_names(section):
         elif re.fullmatch(IDENTIFIER, text):
             names.add(text)
     return names
+
+
+def shared_reachable_models(models, root_name):
+    reachable = set()
+    if root_name is None:
+        return reachable
+
+    def visit(name):
+        spec = models.get(name)
+        if (spec is None or name in reachable or spec.entry is not None
+                or spec.alias_size is not None or spec.variants is not None):
+            return
+        reachable.add(name)
+        for prop in spec.props:
+            visit(prop.type_name)
+
+    visit(root_name)
+    return reachable
 
 
 def model_paths(models, root_name):
@@ -1561,12 +1743,16 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
         register_union_type(name, variants)
     root_compiled = set()
     paths_by_model = {}
+    shared_reachable = shared_reachable_models(models, root_name)
+    local_only_models = {name for name, spec in models.items()
+                         if spec.entry is None and name not in string_types
+                         and name not in unions and name not in shared_reachable}
     if root_name is not None:
         paths_by_model = model_paths(models, root_name)
         for name, spec in models.items():
             if name == root_name or spec.entry is not None or name in string_types or name in unions:
                 continue
-            if not uses_global(spec):
+            if name in local_only_models or not uses_global(spec):
                 continue
             paths = paths_by_model.get(name, [])
             if len(paths) != 1:
@@ -1586,11 +1772,13 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
         if spec.entry is None and name not in string_types and name not in unions:
             is_root = name == shared.type_name
             is_root_compiled = name in root_compiled
+            is_local_only = name in local_only_models
             procs = processes if (is_root or is_root_compiled) else ()
             self_path = paths_by_model.get(name, [()])[0] if is_root_compiled else ()
             outputs[name], entries = object_source(spec, models, points, procs, shared,
                                                    atomic_types, current_locals,
-                                                   self_path=self_path, root_model=root_model if is_root_compiled else None)
+                                                   self_path=self_path, root_model=root_model if is_root_compiled else None,
+                                                   local_only=is_local_only)
             entry_points.update(entries)
     for name, variants in unions.items():
         outputs[name] = union_source(name, variants)

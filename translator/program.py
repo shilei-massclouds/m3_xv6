@@ -72,6 +72,65 @@ def is_value_type(name):
     return name in VALUES or name in STRING_TYPES
 
 
+def is_object_model(name, models):
+    if name in TYPES or name in STRING_TYPES or name in UNION_TYPES:
+        return None
+    model = models.get(name)
+    if (model is not None and model.entry is None and model.alias_size is None
+            and model.variants is None):
+        return model
+    return None
+
+
+def local_model_leaves(model, models, path=(), ancestors=()):
+    """Flatten an object model used as a process local into scalar leaves."""
+    chain = (*ancestors, model.name)
+    leaves = [((*path, "id"), "ID")]
+    for prop in model.props:
+        if prop.is_array:
+            raise prop.line.error("model-typed process locals cannot contain list properties")
+        token = normalize_type(prop.type_name)
+        if prop.type_name in STRING_TYPES:
+            token = "String"
+        elif prop.type_name in UNION_TYPES:
+            token = prop.type_name
+        else:
+            raw = models.get(prop.type_name)
+            if raw is not None:
+                if raw.alias_size is not None:
+                    token = "String"
+                elif raw.variants is not None:
+                    token = normalize_type(prop.type_name)
+                elif raw.entry is not None:
+                    raise prop.line.error("model-typed process locals cannot contain process properties")
+                else:
+                    child = is_object_model(prop.type_name, models)
+                    if child is None:
+                        raise prop.line.error(f"unsupported local model property type: {prop.type_name}")
+                    if child.name in chain:
+                        raise prop.line.error("recursive model-typed process local properties are not supported")
+                    leaves.extend(local_model_leaves(child, models, (*path, prop.name), chain))
+                    continue
+            elif token not in VALUES or token in {"Unit", "ID"}:
+                raise prop.line.error(f"unsupported local model property type: {prop.type_name}")
+        if token not in VALUES or token in {"Unit", "ID"}:
+            raise prop.line.error(f"unsupported local model property type: {prop.type_name}")
+        leaves.append(((*path, prop.name), token))
+    return leaves
+
+
+def union_constructor(expr):
+    if expr.kind != "call" or len(expr.children) != 2:
+        return None
+    callee = expr.children[0]
+    if callee.kind != "field" or callee.children[0].kind != "name":
+        return None
+    union_name = callee.children[0].value
+    if union_name not in UNION_TYPES or callee.value not in UNION_TYPES[union_name]:
+        return None
+    return union_name, callee.value
+
+
 def parse_type(text, line):
     text = text.strip()
     if text.startswith("(") and text.endswith(")"):
@@ -134,11 +193,12 @@ class Compiler:
         self.skip_global = skip_global
         self.self_path = tuple(self_path)
         self.root_model = root_model
-        self.current_locals = dict(current_locals or {})
+        self.current_locals = {name: normalize_type(kind)
+                               for name, kind in (current_locals or {}).items()}
         if not self.current_locals:
             for process in processes:
                 for prop in process.props:
-                    self.current_locals[prop.name] = prop.type_name
+                    self.current_locals[prop.name] = normalize_type(prop.type_name)
         self.entry_points = {}
         self.atomic_types = atomic_types or {}
         self.code, self.labels, self.methods, self.receivers = [], {}, {}, {}
@@ -151,6 +211,7 @@ class Compiler:
         self.next_label = 0
         self.next_alloc = 0
         self.collect(root_model if root_model is not None else root, ())
+        self.collect_process_locals()
 
     def element_size(self, model):
         if model is not None and getattr(model, "alias_size", None) is not None:
@@ -192,6 +253,37 @@ class Compiler:
             elif normalize_type(prop.type_name) not in TYPES or prop.type_name in {"Unit", "ID"}:
                 raise prop.line.error(f"unsupported property type: {prop.type_name}")
 
+    def collect_process_locals(self):
+        for name, kind in self.current_locals.items():
+            child = is_object_model(kind, self.models)
+            if child is None:
+                continue
+            local_model_leaves(child, self.models)
+            self.collect_local(child, ("current", name), ())
+
+    def collect_local(self, model, path, ancestors):
+        self.receivers[path] = model
+        for section in model.methods:
+            method = signature(section)
+            key = (path, method.name)
+            if key in self.methods:
+                raise section.header.error(f"duplicate method: {method.name}")
+            self.methods[key] = (method, self.label())
+        chain = (*ancestors, model.name)
+        for prop in model.props:
+            if prop.is_array:
+                continue
+            if prop.type_name in STRING_TYPES:
+                continue
+            if prop.type_name in UNION_TYPES:
+                self.union_refs.add(prop.type_name)
+                continue
+            child = is_object_model(prop.type_name, self.models)
+            if child is not None:
+                if child.name in chain:
+                    continue
+                self.collect_local(child, (*path, prop.name), chain)
+
     def label(self):
         self.next_label += 1
         return f"@{self.next_label}@"
@@ -205,7 +297,8 @@ class Compiler:
     def build(self):
         for process in self.processes:
             self.entry_points[process.name] = len(self.code)
-            env = {f"current.{prop.name}": (prop.type_name, f"current.{prop.name}") for prop in process.props}
+            env = {f"current.{prop.name}": (normalize_type(prop.type_name), f"current.{prop.name}")
+                   for prop in process.props}
             self.named_labels = {}
             if self.block(self.parse_body(process.entry), env, None, "Unit"):
                 self.emit("Return (\\_ -> VUnit)")
@@ -233,6 +326,12 @@ class Compiler:
     def object_path(self, expr, receiver, line):
         if expr == Expr("name", "self") and receiver is not None:
             return receiver
+        if expr.kind == "field" and expr.children == (Expr("name", "current"),):
+            path = ("current", expr.value)
+            if path in self.receivers:
+                return path
+            if expr.value in self.current_locals:
+                raise line.error(f"current.{expr.value} is not a model receiver")
         if expr.kind == "field" and expr.children == (Expr("name", "global"),):
             root = self.receivers.get(())
             if self.shared_name and expr.value == self.shared_name:
@@ -246,7 +345,7 @@ class Compiler:
             model = self.receivers.get(parent)
             if model and (expr.value == "id" or any(prop.name == expr.value for prop in model.props)):
                 return (*parent, expr.value)
-        raise line.error("expected a field or method on self or global")
+        raise line.error("expected a field or method on self, current, or global")
 
     def field_type(self, path, line):
         parent = self.receivers.get(path[:-1])
@@ -263,6 +362,18 @@ class Compiler:
 
     def access(self, path):
         return "shared" + "".join(f".{part}" for part in path)
+
+    def is_local_path(self, path):
+        return bool(path) and path[0] == "current"
+
+    def local_key(self, path):
+        return ".".join(path)
+
+    def local_read(self, path, token):
+        key = quoted(self.local_key(path))
+        if token in UNION_TYPES:
+            return f"(get {key} frame)"
+        return f"({VALUES[token][1]} (get {key} frame))"
 
     def update(self, path, value):
         def replace(parent, remaining):
@@ -365,6 +476,8 @@ class Compiler:
                     raise line.error(f"unknown current local: current.{value}")
                 if token in UNION_TYPES:
                     return token, f"(get {quoted('current.' + value)} frame)"
+                if token not in VALUES or token == "Unit":
+                    raise line.error(f"cannot read model-typed local current.{value} as a value")
                 return token, f"({VALUES[token][1]} (get {quoted('current.' + value)} frame))"
             if terms == (Expr("name", "self"),) and receiver is None:
                 raise line.error("self is only available in shared object methods; use current.<field> for process locals or global.<object> for shared objects")
@@ -382,6 +495,8 @@ class Compiler:
             token = self.field_type(path, line)
             if token not in VALUES or token == "Unit":
                 raise line.error("read primitive fields into locals; objects remain shared receivers")
+            if self.is_local_path(path):
+                return token, self.local_read(path, token)
             reads.append(path)
             return token, self.access(path)
         if kind == "index":
@@ -472,6 +587,14 @@ class Compiler:
             compiled = [self.compile_value(term, env, receiver, line, reads) for term in expr.children]
             return (tuple(token for token, _ in compiled),
                     f"(VTuple [{', '.join(self.pack(token, code) for token, code in compiled)}])")
+        if union_constructor(expr) is not None:
+            union_name, variant = union_constructor(expr)
+            index = UNION_TYPES[union_name].index(variant)
+            arg_token, arg_code = self.compile_value(expr.children[1], env, receiver, line, reads)
+            if arg_token != normalize_type(variant):
+                raise line.error(f"expected {variant}, got {arg_token}")
+            self.union_refs.add(union_name)
+            return union_name, f"(VSum {index} ({self.pack(arg_token, arg_code)}))"
         if expr.kind == "call" and expr.children[0].kind == "name":
             callee = expr.children[0].value
             if callee.startswith("new") and len(expr.children) == 1:
@@ -498,7 +621,8 @@ class Compiler:
                 if type_name in VALUE_CONSTRUCTORS:
                     self.emit(f"Alloc {quoted(key)} ({VALUE_CONSTRUCTORS[type_name]})")
                     return normalize_type(type_name)
-        if expr.kind == "call" and expr.children[0].kind == "field":
+        if (expr.kind == "call" and expr.children[0].kind == "field"
+                and union_constructor(expr) is None):
             return self.call(expr, env, receiver, line, key)
         reads = []
         token, code = self.compile_value(expr, env, receiver, line, reads)
@@ -802,17 +926,33 @@ class Compiler:
                     base = lhs_expr
                     while base.kind == "field":
                         base = base.children[0]
-                    if base == Expr("name", "current"):
-                        if lhs_expr.children[0] != Expr("name", "current"):
-                            raise line.error("current fields are primitive values")
+                    direct_current = (base == Expr("name", "current")
+                                      and lhs_expr.children == (Expr("name", "current"),))
+                    local_receiver = (base == Expr("name", "current")
+                                      or (base == Expr("name", "self") and receiver is not None
+                                          and receiver[0:1] == ("current",)))
+                    if direct_current:
                         field = lhs_expr.value
                         expected = self.current_locals.get(field)
                         if expected is None:
                             raise line.error(f"unknown current local: current.{field}")
+                        if expected not in VALUES or expected == "Unit":
+                            raise line.error(f"cannot assign a whole model-typed local: current.{field}")
                         key = f"current.{field}"
                         token = self.bind_expression(expression(line, rhs), env, receiver, line, key)
                         if expected != token:
                             raise line.error(f"expected {expected} for current.{field}, got {token}")
+                    elif local_receiver:
+                        path = self.object_path(lhs_expr, receiver, line)
+                        if path in self.receivers:
+                            raise line.error(f"cannot assign a whole model-typed local: {'.'.join(path)}")
+                        expected = self.field_type(path, line)
+                        if expected not in VALUES or expected in {"Unit", "ID"}:
+                            raise line.error(f"expected writable {expected} field")
+                        key = self.local_key(path)
+                        token = self.bind_expression(expression(line, rhs), env, receiver, line, key)
+                        if expected != token:
+                            raise line.error(f"expected {expected} for {'.'.join(path)}, got {token}")
                     else:
                         if base == Expr("name", "self") and receiver is None:
                             raise line.error("self is only available in shared object methods; use current.<field> for process locals or global.<object> for shared objects")
