@@ -7,6 +7,7 @@ module Primitives.IntToken
     , newIntTokenAtLeast
     , newIntTokenInRange
     , intTokenID
+    , falseIntToken
     , input
     , assume
     , TokenRefinement(refineBy)

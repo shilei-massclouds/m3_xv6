@@ -18,11 +18,19 @@ STRING_TYPES = {}
 # Value constructors callable inside method bodies: name -> Haskell `Proof Value`
 # expression, allocated through the Alloc step.
 VALUE_CONSTRUCTORS = {"Int": "VInt <$> newIntToken", "String": "VString <$> Strings.newStringToken"}
+# Sum types: name -> tuple of variant type names (declaration order = variant index).
+UNION_TYPES = {}
 
 
 def register_string_type(name, size):
     STRING_TYPES[name] = size
     VALUE_CONSTRUCTORS[name] = f"VString <$> Strings.newStringTokenOfLength {size}"
+
+
+def register_union_type(name, variants):
+    UNION_TYPES[name] = variants
+    TYPES[name] = "Value"
+    VALUES[name] = ("Prelude.id", "Prelude.id")
 
 
 @dataclass(frozen=True)
@@ -130,6 +138,7 @@ class Compiler:
         self.entry_points = {}
         self.atomic_types = atomic_types or {}
         self.code, self.labels, self.methods, self.receivers = [], {}, {}, {}
+        self.union_refs = set()
         self.named_labels = {}
         self.last_shared = None
         self.array_sizes = {}
@@ -165,6 +174,8 @@ class Compiler:
                         f"array element {prop.type_name} must be a fixed-length string or object model")
             elif prop.type_name in STRING_TYPES:
                 pass
+            elif prop.type_name in UNION_TYPES:
+                self.union_refs.add(prop.type_name)
             elif prop.type_name in self.models:
                 child = self.models[prop.type_name]
                 if child.alias_size is not None:
@@ -336,6 +347,8 @@ class Compiler:
                 return "Bool", f"(Atomic.boolean {value})"
             if value in env:
                 token, key = env[value]
+                if token in UNION_TYPES:
+                    return token, f"(get {quoted(key)} frame)"
                 return token, f"({VALUES[token][1]} (get {quoted(key)} frame))"
             raise line.error(f"unknown local: {value}")
         if kind == "field":
@@ -343,6 +356,8 @@ class Compiler:
                 token = self.current_locals.get(value)
                 if token is None:
                     raise line.error(f"unknown current local: current.{value}")
+                if token in UNION_TYPES:
+                    return token, f"(get {quoted('current.' + value)} frame)"
                 return token, f"({VALUES[token][1]} (get {quoted('current.' + value)} frame))"
             if terms == (Expr("name", "self"),) and receiver is None:
                 raise line.error("self is only available in shared object methods; use current.<field> for process locals or global.<object> for shared objects")
@@ -398,6 +413,27 @@ class Compiler:
                 expect(token, "Int")
             function = "slice" if len(bounds) == 2 else "sliceFrom"
             return "String", f"(Strings.{function} {' '.join(code for _, code in bounds)} {source})"
+        if kind == "call" and terms[0].kind == "field" and len(terms) == 2:
+            base = terms[0].children[0]
+            if base.kind == "name" and base.value in UNION_TYPES:
+                union_name = base.value
+                variant = terms[0].value
+                variants = UNION_TYPES[union_name]
+                if variant not in variants:
+                    raise line.error(f"{union_name} has no variant {variant}")
+                index = variants.index(variant)
+                arg_token, arg_code = sub(terms[1])
+                expect(arg_token, variant)
+                self.union_refs.add(union_name)
+                return union_name, f"(VSum {index} ({self.pack(arg_token, arg_code)}))"
+        if kind == "call" and terms[0].kind == "name" and len(terms) == 2:
+            accessor = terms[0].value
+            if accessor.startswith("to"):
+                variant = accessor[2:]
+                arg_token, arg_code = sub(terms[1])
+                if arg_token in UNION_TYPES and variant in UNION_TYPES[arg_token]:
+                    self.union_refs.add(arg_token)
+                    return normalize_type(variant), f"({arg_token}.{accessor} {arg_code})"
         if kind == "call" and terms[0] == Expr("name", "repeatByte"):
             _, *args = terms
             if len(args) != 2 or args[0].kind != "integer":
@@ -438,6 +474,8 @@ class Compiler:
 
     def pack(self, token, code):
         if isinstance(token, tuple):
+            return code
+        if token in UNION_TYPES:
             return code
         return "VUnit" if token == "Unit" else f"({VALUES[token][0]} {code})"
 

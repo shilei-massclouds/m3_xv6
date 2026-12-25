@@ -17,7 +17,7 @@ data RunState = Running | BusyCheck deriving (Eq, Show)
 
 data Notification = Quiet | Broadcast deriving (Eq, Show)
 
-data Value = VInt IntToken | VString StringToken | VBool BoolToken | VID ID | VUnit | VTuple [Value]
+data Value = VInt IntToken | VString StringToken | VBool BoolToken | VID ID | VUnit | VTuple [Value] | VSum Int Value
     | VRef IntToken | VMaybeRef (BoolToken, IntToken)
 
 data Frame = Frame

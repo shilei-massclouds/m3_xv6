@@ -11,7 +11,7 @@ from string import Template
 
 from syntax import Expr, IDENTIFIER, Line, Section, SpecError, expression, sections, spec_imports
 from program import (Compiler, TYPES, VALUES, signature, register_string_type, register_ref_type,
-                     normalize_type, STRING_TYPES, REF_TYPES)
+                     register_union_type, normalize_type, STRING_TYPES, REF_TYPES, UNION_TYPES)
 
 
 CONSTRUCTORS = {"newInt": ("newIntToken", 0), "newIntAtLeast": ("newIntTokenAtLeast", 1),
@@ -55,6 +55,7 @@ class Model:
     methods: list[Section]
     entry: Section | None
     alias_size: int | None = None
+    variants: tuple | None = None
     refs: tuple = ()
 
 
@@ -146,14 +147,33 @@ def parse_refs(section):
     return tuple(refs)
 
 
+def union_variants(section, name):
+    match = re.fullmatch(rf"union\s+({IDENTIFIER})\s*=\s*(.+)", section.header.text)
+    if not match:
+        raise section.header.error("expected union Name = T1 | T2 | ...")
+    declared, variants_text = match.groups()
+    if declared.casefold() != name.casefold():
+        raise section.header.error(f"union name {declared} does not match the file name {name}")
+    variants = tuple(part.strip() for part in variants_text.split("|"))
+    if len(variants) < 2 or not all(re.fullmatch(IDENTIFIER, part) for part in variants):
+        raise section.header.error("union requires at least two identifier variants")
+    if len(set(variants)) != len(variants):
+        raise section.header.error("union variants must be distinct")
+    return variants
+
+
 def model(path, name):
     blocks = sections(path)
     if not blocks:
-        raise SpecError(f"{path}: expected a props, locals, or alias section")
+        raise SpecError(f"{path}: expected a props, locals, alias, or union section")
     if blocks[0].header.text.startswith("alias "):
         if len(blocks) != 1:
             raise blocks[1].header.error("an alias declaration must stand alone")
         return Model(name, [], [], None, alias_size=alias_size(blocks[0], name))
+    if blocks[0].header.text.startswith("union "):
+        if len(blocks) != 1:
+            raise blocks[1].header.error("a union declaration must stand alone")
+        return Model(name, [], [], None, variants=union_variants(blocks[0], name))
     if blocks[0].header.text not in {"props:", "locals:"}:
         raise SpecError(f"{path}: expected a props or locals section")
     declaration = blocks[0].header.text
@@ -218,6 +238,18 @@ def render(expr, line, bindings, process_locals=None):
         receiver, start, *end = map(sub, terms)
         return f"(Strings.slice {start} {end[0]} {receiver})" if end else f"(Strings.sliceFrom {start} {receiver})"
     callee, *args = terms
+    if callee.kind == "field" and callee.children[0].kind == "name":
+        base = callee.children[0]
+        if base.value in UNION_TYPES:
+            union_name = base.value
+            variant = callee.value
+            variants = UNION_TYPES[union_name]
+            if variant not in variants:
+                raise line.error(f"{union_name} has no variant {variant}")
+            if len(args) != 1:
+                raise line.error(f"{union_name}.{variant} expects one argument")
+            ctor = variant[:1].lower() + variant[1:]
+            return f"({union_name}.{ctor} <$> {sub(args[0])})"
     constructor = CONSTRUCTORS.get(callee.value) if callee.kind == "name" else None
     if constructor is None or len(args) != constructor[1]:
         raise line.error("unsupported function call in expression")
@@ -315,6 +347,8 @@ def initialized_props(props, models):
             if prop.initializer != expected:
                 raise prop.line.error(f"expected new{prop.type_name}()")
             value = f"Strings.newStringTokenOfLength {STRING_TYPES[prop.type_name]}"
+        elif prop.type_name in UNION_TYPES:
+            value = render(prop.initializer, prop.line, bindings)
         elif prop.type_name in models:
             expected = Expr("call", children=(Expr("name", f"new{prop.type_name}"),))
             if prop.initializer != expected:
@@ -368,6 +402,33 @@ def parse_method_body(section):
     return statements
 
 
+def union_source(name, variants):
+    false_token = {"Int": "falseIntToken", "String": "Strings.falseStringToken"}
+    natives = {"Int": "IntToken", "String": "Strings.StringToken"}
+    body = []
+    exports = []
+    for index, variant in enumerate(variants):
+        if variant not in false_token:
+            raise SpecError(f"unsupported union variant type: {variant}")
+        ctor = variant[:1].lower() + variant[1:]
+        value_ctor = VALUES[variant][0]
+        native = natives[variant]
+        false = false_token[variant]
+        exports.append(ctor)
+        body.append(f"{ctor} :: {native} -> Value\n{ctor} value = VSum {index} ({value_ctor} value)")
+        accessor = f"to{variant}"
+        exports.append(accessor)
+        body.append(f"{accessor} :: Value -> {native}\n"
+                    f"{accessor} (VSum {index} ({value_ctor} value)) = value\n"
+                    f"{accessor} _ = {false}")
+    header = (f"{{-# LANGUAGE OverloadedRecordDot #-}}\n\n"
+              f"module {name} ({', '.join(exports)}) where\n\n"
+              f"import Primitives.IntToken (IntToken, falseIntToken)\n"
+              f"import qualified Primitives.StringToken as Strings\n"
+              f"import Verification.Steps (Value(..))\n\n")
+    return header + "\n".join(body) + "\n"
+
+
 def object_source(spec, models, points, processes=(), shared=None, atomic_types=None, current_locals=None):
     compiler = Compiler(spec, models, points, parse_method_body, Conditional, processes,
                         shared.name if shared else None, atomic_types, current_locals)
@@ -394,7 +455,8 @@ def object_source(spec, models, points, processes=(), shared=None, atomic_types=
     if set(names) & {"program", f"new{spec.name}"}:
         raise SpecError(f"{spec.name}: method name conflicts with generated code")
     imported_models = ({model.name for model in compiler.receivers.values()}
-                       | {model.name for model in compiler.list_models.values()})
+                       | {model.name for model in compiler.list_models.values()}
+                       | compiler.union_refs)
     imports = sorted(imported_models - {spec.name})
     members = ["id :: ID"] + [f"{prop.name} :: {member_type(prop, models)}" for prop in spec.props]
     initializers, assignments = initialized_props(spec.props, models)
@@ -1068,6 +1130,9 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
     string_types = {name: element_size(spec) for name, spec in models.items() if element_size(spec) is not None}
     for name, size in string_types.items():
         register_string_type(name, size)
+    unions = {name: spec.variants for name, spec in models.items() if spec.variants is not None}
+    for name, variants in unions.items():
+        register_union_type(name, variants)
     template = Template((template_dir / "Main.hs.in").read_text(encoding="utf-8"))
     main, shared, processes = main_source(entry, globals_, scenarios, models, template, source_dir)
     points = {line: number for number, line in enumerate(
@@ -1078,11 +1143,13 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
     current_locals = ({prop.name: normalize_type(prop.type_name) for prop in processes[0].props}
                       if processes else {})
     for name, spec in models.items():
-        if spec.entry is None and name not in string_types:
+        if spec.entry is None and name not in string_types and name not in unions:
             outputs[name], entries = object_source(spec, models, points,
                                                    processes if name == shared.type_name else (), shared,
                                                    atomic_types, current_locals)
             entry_points.update(entries)
+    for name, variants in unions.items():
+        outputs[name] = union_source(name, variants)
     for process in processes:
         outputs[process.name] = process_source(process, shared, models, entry_points[process.name])
     outputs["Main"] = main

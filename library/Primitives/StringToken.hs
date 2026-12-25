@@ -9,6 +9,7 @@ module Primitives.StringToken
     , newStringTokenOfLength
     , repeatByte
     , stringTokenID
+    , falseStringToken
     , (++)
     , stringLength
     , slice
@@ -55,6 +56,10 @@ restrictToken extra (StringChoice (Predicate condition conditionGuard) left righ
 stringTokenID :: StringToken -> Maybe ID
 stringTokenID (StringToken _ _ identity) = identity
 stringTokenID (StringChoice _ _ _) = Nothing
+
+-- A string with an unsatisfiable guard; see falseIntToken.
+falseStringToken :: StringToken
+falseStringToken = StringToken [] (SBV.literal False) Nothing
 
 instance TokenRefinement StringToken where
     refineBy matches token =

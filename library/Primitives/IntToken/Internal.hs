@@ -17,6 +17,11 @@ data IntToken = IntToken SBV.SInteger SBV.SBool (Maybe ID)
 intTokenID :: IntToken -> Maybe ID
 intTokenID (IntToken _ _ identity) = identity
 
+-- A value with an unsatisfiable guard: any assertion involving it becomes
+-- unreachable. Used as the result of a sum-type accessor on the wrong variant.
+falseIntToken :: IntToken
+falseIntToken = IntToken (SBV.literal 0) (SBV.literal False) Nothing
+
 data Predicate = Predicate SBV.SBool SBV.SBool
 
 infixr 3 .&&.
