@@ -98,6 +98,15 @@ or `global.object.method(...)` in a process entry or `main()`; implicit self
 calls such as `method(...)` are rejected. Composite properties use their
 model's constructor, for example `lock: SpinLock = newSpinLock()`.
 
+Model constructors accept either no arguments, using the declared property
+initializers, or one argument per property in declaration order, for example
+`newDentry(newString(), 2)`. Object lists can be initialized homogeneously with
+`newList(N, newItem(...))`, where the same constructor call is evaluated once
+per element, or element by element with
+`newList(N, [newItem(...), newItem(...), ...])`. The explicit list form may also
+omit `N` (`newList([...])`) or use a list literal (`[...]`), in which case the
+count is the number of entries. Explicit element counts must match `N`.
+
 Each shared primitive read/write is a scheduling point. A statement cannot
 perform multiple shared accesses: first use `let offset = self.offset`, then
 calculate with `offset`. Locals hold snapshots. Pure calculations, branches,
@@ -260,7 +269,8 @@ not a module per path.
 
 ## Tests and current subset
 
-`make test` runs Primitive and translator-infrastructure tests. Run
+`make test` runs Primitive, translator error-fixture, and
+translator-infrastructure tests. Run
 `make -C translator test` for the generated-code fixtures, or select
 `CASE=Schedule`, `CASE=SpinLock` or `CASE=AtomicCalls`. Object-level
 verification does not use a handwritten Haskell test suite. Run its `.spec`
@@ -295,7 +305,17 @@ In `main()`, `let result = global.object.method(...)` binds a method's return
 value. A standalone `global.object.method(...)` discards the return value.
 Both forms call a method on the shared root object sequentially outside the
 scheduled region and carry the updated object into subsequent statements.
-Method calls cannot be nested in other expressions.
+Method calls cannot be nested in other expressions. Constructor calls such as
+`newInt()`, `newString()`, or `newModel(...)` may be written directly as method
+arguments, `let` initializers, and inside `ensures` expressions; their symbolic
+allocations are lifted ahead of the enclosing statement.
+
+`main()` can also read scalar fields directly: a reference's scalar field such
+as `ref.value` selects that field from the referenced item in its declared
+object list, and `global.<root>...` reads scalar properties through nested
+objects (including `String.len`). Process handles expose completed private
+fields and `id`. List fields, object-valued fields, and invalid or null
+references cannot be read directly this way and must go through methods.
 
 In `main()`, `ensures_when(condition, assertion)` checks the assertion only
 when the symbolic condition holds. A false condition skips only this assertion,

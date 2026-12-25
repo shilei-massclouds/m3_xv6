@@ -52,3 +52,36 @@ main():
     let looked = global.cache.inner.lookup(lookupTarget)
     let lookedUp = global.cache.inner.valueOf(looked)
     ensures(lookedUp == lookupTarget)
+
+    let seeded5 = global.cache.inner.seededFlag(5)
+    let seeded9 = global.cache.inner.seededFlag(9)
+    let seeded12 = global.cache.inner.seededFlag(12)
+    let seeded99 = global.cache.inner.seededFlag(99)
+    let seededCount = global.cache.inner.seededTrueCount()
+    let initializedCount = global.cache.inner.initializedCount()
+    let explicitCount = global.cache.inner.explicitCount()
+    let literalCount = global.cache.inner.literalCount()
+    ensures(seeded5 == True)
+    ensures(seeded9 == False)
+    ensures(seeded12 == True)
+    ensures(seeded99 == False)
+    ensures(seededCount == 5)
+    ensures(initializedCount == 4)
+    ensures(explicitCount == 6)
+    ensures(literalCount == 10)
+
+    let direct = global.cache.inner.lookup(newInt())
+    let directValue = global.cache.inner.valueOf(direct)
+    let directField = direct.value
+    let directCount = direct.count
+    let directFlag = direct.flag
+    let directFieldCount = global.cache.inner.countOf(direct)
+    let directFieldFlag = global.cache.inner.flagOf(direct)
+    ensures(directField == directValue)
+    ensures(directCount == directFieldCount)
+    ensures(directFlag == directFieldFlag)
+
+    let ranged = global.cache.inner.lookup(newIntInRange(0, 10))
+    let rangedValue = global.cache.inner.valueOf(ranged)
+    let rangedField = ranged.value
+    ensures(rangedField == rangedValue)

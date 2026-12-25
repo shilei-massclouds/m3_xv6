@@ -172,6 +172,15 @@ class ExpressionParser:
                 raise self.line.error("expected a lambda parameter")
             self.take("->")
             left = Expr("lambda", parameter, (self.parse(),))
+        elif token == "[":
+            elements = []
+            if self.peek() != "]":
+                elements.append(self.parse())
+                while self.peek() == ",":
+                    self.take()
+                    elements.append(self.parse())
+            self.take("]")
+            left = Expr("list", children=tuple(elements))
         elif re.fullmatch(IDENTIFIER, token):
             left = Expr("name", token)
         elif token.isdecimal():

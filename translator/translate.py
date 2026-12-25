@@ -102,17 +102,26 @@ def fields(section):
 
 
 def array_count(initializer, line):
+    if initializer.kind == "list":
+        if initializer.children:
+            return len(initializer.children)
+        raise line.error("lists must contain at least one initializer")
     if initializer.kind == "call" and initializer.children[0] in (
             Expr("name", "newSectors"), Expr("name", "newList")):
         callee = initializer.children[0].value
         args = initializer.children[1:]
+        if callee == "newList" and len(args) == 1 and args[0].kind == "list":
+            if args[0].children:
+                return len(args[0].children)
+            raise line.error("lists must contain at least one initializer")
         count_arg = args[0] if args else None
         valid_arity = len(args) == (1 if callee == "newSectors" else 2)
         if valid_arity and count_arg.kind == "integer" and int(count_arg.value) > 0:
             return int(count_arg.value)
         if valid_arity and count_arg.kind == "field" and count_arg.children == (Expr("name", "self"),):
             return count_arg
-    raise line.error("expected newSectors(N) or newList(N, newElement()) with a positive count")
+    raise line.error("expected newSectors(N), newList(N, initializer), newList([initializers]), "
+                     "or [initializers] with a positive count")
 
 
 def alias_size(section, name):
@@ -204,9 +213,25 @@ def model(path, name):
     return Model(name, props, methods, entry, refs=refs)
 
 
-def render(expr, line, bindings, process_locals=None):
+def proof_expression(expr):
+    if expr.kind != "call":
+        return False
+    callee, *args = expr.children
+    if callee.kind == "name":
+        name = callee.value
+        if name in CONSTRUCTORS and name != "repeatByte":
+            return True
+        if name.startswith("new") and name[3:] in STRING_TYPES:
+            return True
+        return False
+    if callee.kind == "field" and callee.children[0].kind == "name":
+        return callee.children[0].value in UNION_TYPES
+    return False
+
+
+def render(expr, line, bindings):
     def sub(term):
-        return render(term, line, bindings, process_locals)
+        return render(term, line, bindings)
 
     kind, value, terms = expr.kind, expr.value, expr.children
     if kind == "name":
@@ -221,10 +246,6 @@ def render(expr, line, bindings, process_locals=None):
         return value
     if kind == "field":
         base = terms[0]
-        if (process_locals and (base.kind == "name" or
-                base.kind == "field" and base.children == (Expr("name", "global"),))
-                and value in process_locals.get(base.value, ())):
-            return f"{sub(base)}.locals.{value}"
         return f"{sub(base)}.{value}"
     if kind == "negate":
         return f"(negate {sub(terms[0])})"
@@ -251,11 +272,184 @@ def render(expr, line, bindings, process_locals=None):
             if len(args) != 1:
                 raise line.error(f"{union_name}.{variant} expects one argument")
             ctor = variant[:1].lower() + variant[1:]
-            return f"({union_name}.{ctor} <$> {sub(args[0])})"
+            argument = sub(args[0])
+            if proof_expression(args[0]):
+                return f"({union_name}.{ctor} <$> {argument})"
+            return f"(pure ({union_name}.{ctor} {argument}))"
+    if callee.kind == "name" and callee.value.startswith("new") and callee.value[3:] in STRING_TYPES:
+        if args:
+            raise line.error(f"{callee.value} expects no arguments")
+        return f"Strings.newStringTokenOfLength {STRING_TYPES[callee.value[3:]]}"
     constructor = CONSTRUCTORS.get(callee.value) if callee.kind == "name" else None
     if constructor is None or len(args) != constructor[1]:
         raise line.error("unsupported function call in expression")
     return f"({' '.join([constructor[0], *map(sub, args)])})" if args else constructor[0]
+
+
+class InitializerCompiler:
+    """Compile expressions, hoisting Proof actions into a do block."""
+
+    def __init__(self, line, bindings, binding_types, models, prefix="",
+                 action_wrapper=None, field_resolver=None):
+        self.line = line
+        self.bindings = bindings
+        self.binding_types = binding_types
+        self.models = models
+        self.prefix = prefix
+        self.action_wrapper = action_wrapper or (lambda code: code)
+        self.field_resolver = field_resolver
+        self.steps = []
+        self.next_temp = 0
+
+    def fresh(self, hint):
+        self.next_temp += 1
+        return f"{self.prefix}arg_{hint}_{self.next_temp}"
+
+    def action(self, hint, code, token):
+        name = self.fresh(hint)
+        self.steps.append(f"{name} <- {self.action_wrapper(code)}")
+        return token, name
+
+    def compile(self, expr):
+        line = self.line
+        kind, value, terms = expr.kind, expr.value, expr.children
+        if kind == "integer":
+            return "Int", value
+        if kind == "name":
+            if value == "NullRef":
+                return "_NullRef", "(-1)"
+            if value in {"True", "False"}:
+                return "Bool", f"(Atomic.boolean {value})"
+            if value not in self.bindings or value not in self.binding_types:
+                raise line.error(f"unknown name in initializer: {value}")
+            return self.binding_types[value], self.bindings[value]
+        if kind == "field":
+            if self.field_resolver is not None:
+                resolved = self.field_resolver(expr, self)
+                if resolved is not None:
+                    return resolved
+            if terms == (Expr("name", "self"),) and value in self.bindings:
+                if value not in self.binding_types:
+                    raise line.error(f"unknown initializer field: self.{value}")
+                return self.binding_types[value], self.bindings[value]
+            raise line.error("constructor arguments may only reference literal values, earlier properties, or constructors")
+        if kind == "negate":
+            token, code = self.compile(terms[0])
+            if token != "Int":
+                raise line.error("negate expects Int")
+            return "Int", f"(negate {code})"
+        if kind == "binary":
+            left_token, left = self.compile(terms[0])
+            right_token, right = self.compile(terms[1])
+            if left_token == "_NullRef":
+                left_token = right_token
+            if right_token == "_NullRef":
+                right_token = left_token
+            comparison = value in {"==", "!=", "/=", "<", "<=", ">", ">="}
+            int_like = lambda token: token == "Int" or token in REF_TYPES
+            if left_token != right_token:
+                if not (comparison and int_like(left_token) and int_like(right_token)):
+                    raise line.error(f"expected {left_token}, got {right_token}")
+            if value in {"&&", "||"}:
+                if left_token != "Bool":
+                    raise line.error("logical operators expect Bool")
+                return "Bool", (f"(Atomic.fromPredicate (Atomic.asPredicate {left} "
+                                f".{value}. Atomic.asPredicate {right}))")
+            if comparison:
+                if value in {"<", "<=", ">", ">="} and not int_like(left_token):
+                    raise line.error("ordered comparisons expect Int")
+                operator = OPERATORS.get(value, value)
+                return "Bool", f"(Atomic.fromPredicate ({left} {operator} {right}))"
+            if value == "++":
+                if left_token != "String":
+                    raise line.error("++ expects String")
+                return "String", f"({left} Strings.++ {right})"
+            if left_token != "Int":
+                raise line.error(f"{value} expects Int")
+            return "Int", f"({left} {value} {right})"
+        if kind == "slice":
+            token, receiver = self.compile(terms[0])
+            if token != "String":
+                raise line.error("slice expects String")
+            bounds = []
+            for bound in terms[1:]:
+                bound_token, bound_code = self.compile(bound)
+                if bound_token != "Int":
+                    raise line.error("slice bounds expect Int")
+                bounds.append(bound_code)
+            if len(bounds) == 2:
+                return "String", f"(Strings.slice {bounds[0]} {bounds[1]} {receiver})"
+            return "String", f"(Strings.sliceFrom {bounds[0]} {receiver})"
+        if kind == "call":
+            callee, *args = terms
+            if callee.kind == "field" and callee.children[0].kind == "name":
+                base = callee.children[0]
+                if base.value in UNION_TYPES:
+                    union_name = base.value
+                    variant = callee.value
+                    variants = UNION_TYPES[union_name]
+                    if variant not in variants or len(args) != 1:
+                        raise line.error(f"invalid {union_name} constructor call")
+                    arg_token, arg_code = self.compile(args[0])
+                    if arg_token != normalize_type(variant):
+                        raise line.error(f"{union_name}.{variant} expects {variant}, got {arg_token}")
+                    ctor = variant[:1].lower() + variant[1:]
+                    return union_name, f"({union_name}.{ctor} {arg_code})"
+            if callee.kind == "name":
+                name = callee.value
+                if name == "newList":
+                    raise line.error("nested newList initializers are not supported")
+                constructor = CONSTRUCTORS.get(name)
+                if constructor is not None:
+                    if len(args) != constructor[1]:
+                        raise line.error(f"{name} expects {constructor[1]} arguments")
+                    if name == "repeatByte":
+                        if args[0].kind != "integer" or not 0 <= int(args[0].value) <= 255:
+                            raise line.error("repeatByte expects a literal byte in the range 0..255")
+                        length_token, length_code = self.compile(args[1])
+                        if length_token != "Int":
+                            raise line.error("repeatByte expects an Int length")
+                        return "String", f"(Strings.repeatByte {int(args[0].value)} {length_code})"
+                    if name in {"newIntAtLeast", "newStringOfLength"}:
+                        arg_token, arg_code = self.compile(args[0])
+                        if arg_token != "Int":
+                            raise line.error(f"{name} expects Int")
+                        action = f"{constructor[0]} {arg_code}"
+                        return self.action(name, action, "Int" if name.startswith("newInt") else "String")
+                    if name == "newIntInRange":
+                        lower_token, lower = self.compile(args[0])
+                        upper_token, upper = self.compile(args[1])
+                        if lower_token != "Int" or upper_token != "Int":
+                            raise line.error("newIntInRange expects Int bounds")
+                        return self.action(name, f"newIntTokenInRange {lower} {upper}", "Int")
+                    token = {"newInt": "Int", "newString": "String", "newAtomicBool": "AtomicBool"}[name]
+                    return self.action(name, constructor[0], token)
+                if name.startswith("new") and name[3:] in STRING_TYPES:
+                    if args:
+                        raise line.error(f"{name} expects no arguments")
+                    size = STRING_TYPES[name[3:]]
+                    return self.action(name, f"Strings.newStringTokenOfLength {size}", "String")
+                if name.startswith("new") and name[3:] in self.models:
+                    model = self.models[name[3:]]
+                    if model.alias_size is not None or model.variants is not None or model.entry is not None:
+                        raise line.error(f"{name} is not an object constructor")
+                    if len(args) not in (0, len(model.props)):
+                        raise line.error(f"{name} expects 0 or {len(model.props)} arguments")
+                    arg_codes = []
+                    for arg_expr, prop in zip(args, model.props):
+                        if prop.is_array:
+                            raise line.error(f"{name} cannot initialize list property {prop.name} by argument")
+                        arg_token, arg_code = self.compile(arg_expr)
+                        expected = normalize_type(prop.type_name)
+                        if arg_token != expected:
+                            raise line.error(f"{name} property {prop.name} expects {expected}, got {arg_token}")
+                        arg_codes.append(arg_code)
+                    action = f"{model.name}.new{model.name}"
+                    if arg_codes:
+                        action += " " + " ".join(arg_codes)
+                    return self.action(name, action, model.name)
+            raise line.error("unsupported constructor argument expression")
+        raise line.error("unsupported constructor argument expression")
 
 
 def haskell_type(type_name, line):
@@ -337,17 +531,77 @@ def initialized_props(props, models):
                 value = f"Strings.newStringTokenOfLength ({count_code} * {size})"
             elif element is not None and element.entry is None:
                 initializer = prop.initializer
-                if not (initializer.kind == "call"
-                        and initializer.children[0] == Expr("name", "newList")
-                        and len(initializer.children) == 3):
-                    raise prop.line.error("object lists must be initialized with newList(N, newElement())")
+                homogeneous = None
+                entries = None
+                if initializer.kind == "list":
+                    entries = initializer.children
+                elif (initializer.kind == "call"
+                        and initializer.children[0] == Expr("name", "newList")):
+                    args = initializer.children[1:]
+                    if len(args) == 1 and args[0].kind == "list":
+                        entries = args[0].children
+                    elif len(args) == 2 and args[1].kind == "list":
+                        entries = args[1].children
+                    elif len(args) == 2:
+                        homogeneous = args[1]
+                    else:
+                        raise prop.line.error(
+                            "object lists must be initialized with newList(N, newElement(...)) "
+                            "or newList([newElement(...), ...])")
+                else:
+                    raise prop.line.error(
+                        "object lists must be initialized with newList(N, newElement(...)) "
+                        "or newList([newElement(...), ...])")
                 if not isinstance(prop.array_count, int):
                     raise prop.line.error("object list count must be a positive literal")
-                constructor = initializer.children[2]
-                expected = Expr("call", children=(Expr("name", f"new{prop.type_name}"),))
-                if constructor != expected:
-                    raise prop.line.error(f"expected new{prop.type_name}() as list element constructor")
-                value = f"sequence [{element.name}.new{element.name} | _ <- [1 .. {prop.array_count}]]"
+                binding_types = {name: normalize_type(declared[name].type_name)
+                                 for name in bindings if name in declared}
+
+                def constructor_args(expr):
+                    expected_name = f"new{element.name}"
+                    if expr.kind != "call" or expr.children[0] != Expr("name", expected_name):
+                        raise prop.line.error(f"expected {expected_name}(...) as list element constructor")
+                    args = expr.children[1:]
+                    if len(args) not in (0, len(element.props)):
+                        raise prop.line.error(
+                            f"{expected_name} expects 0 or {len(element.props)} property arguments")
+                    return args
+
+                def compiled_action(expr):
+                    args = constructor_args(expr)
+                    compiler = InitializerCompiler(prop.line, bindings, binding_types, models)
+                    arg_codes = []
+                    for arg_expr, element_prop in zip(args, element.props):
+                        if element_prop.is_array:
+                            raise prop.line.error(
+                                f"{element.name}.{element_prop.name} is a list property and "
+                                "cannot be initialized by constructor argument")
+                        arg_token, arg_code = compiler.compile(arg_expr)
+                        expected = normalize_type(element_prop.type_name)
+                        if arg_token != expected:
+                            raise prop.line.error(
+                                f"{element.name}.{element_prop.name} expects {expected}, got {arg_token}")
+                        arg_codes.append(arg_code)
+                    action = f"{element.name}.new{element.name}"
+                    if arg_codes:
+                        action += "With " + " ".join(arg_codes)
+                    if compiler.steps:
+                        return "(do { " + "; ".join([*compiler.steps, action]) + " })"
+                    return action
+
+                if entries is not None:
+                    if len(entries) != prop.array_count:
+                        raise prop.line.error(
+                            f"list initializer has {len(entries)} elements, expected {prop.array_count}")
+                    actions = [compiled_action(entry) for entry in entries]
+                    value = "sequence [" + ", ".join(actions) + "]"
+                else:
+                    args = constructor_args(homogeneous)
+                    if not args:
+                        value = f"sequence [{element.name}.new{element.name} | _ <- [1 .. {prop.array_count}]]"
+                    else:
+                        action = compiled_action(homogeneous)
+                        value = f"sequence (replicate {prop.array_count} ({action}))"
             else:
                 raise prop.line.error(f"array element {prop.type_name} must be a fixed-length string or object model")
         elif prop.type_name in STRING_TYPES:
@@ -464,7 +718,7 @@ def object_source(spec, models, points, processes=(), shared=None, atomic_types=
                        f"{name} {pattern} = do\n"
                        f"    (updated, {returned}) <- runProgram defaultMaxSteps {program_ref} receiver (start {compiler.labels[label]} [{bindings}])\n"
                        f"    pure (updated, {unwrap})\n")
-    if set(names) & {"program", f"new{spec.name}"}:
+    if set(names) & {"program", f"new{spec.name}", f"new{spec.name}With"}:
         raise SpecError(f"{spec.name}: method name conflicts with generated code")
 
     def in_subtree(path, root_path):
@@ -485,11 +739,26 @@ def object_source(spec, models, points, processes=(), shared=None, atomic_types=
     members = ["id :: ID"] + [f"{prop.name} :: {member_type(prop, models)}" for prop in spec.props]
     initializers, assignments = initialized_props(spec.props, models)
     fields_text = ", ".join(["id = identity", *assignments])
-    exported = [f"{spec.name}(..)", f"new{spec.name}", *(f"{spec.name}.{name}" for name in names)]
+    with_constructor = ""
+    with_name = f"new{spec.name}With"
+    if spec.props:
+        parameter_names = [f"arg_{prop.name}" for prop in spec.props]
+        parameter_types = [member_type(prop, models) for prop in spec.props]
+        with_fields = ", ".join(["id = identity", *(f"{prop.name} = arg_{prop.name}" for prop in spec.props)])
+        with_constructor = (
+            f"{with_name} :: {' -> '.join([*parameter_types, f'Proof {spec.name}'])}\n"
+            f"{with_name} {' '.join(parameter_names)} = do\n"
+            f"    identity <- newID\n"
+            f"    pure {spec.name} {{{with_fields}}}\n\n"
+        )
+    exported = [f"{spec.name}(..)", f"new{spec.name}"]
+    if spec.props:
+        exported.append(with_name)
     program_block = ""
     if root_model is None:
-        exported.insert(2, "program")
+        exported.append("program")
         program_block = f"program :: [Step {spec.name}]\nprogram =\n    {code}\n\n"
+    exported.extend(f"{spec.name}.{name}" for name in names)
     exports = ", ".join(exported)
     control_import = ""
     return (f"{{-# LANGUAGE OverloadedRecordDot #-}}\n\nmodule {spec.name} ({exports}) where\n\n{IMPORTS}\n"
@@ -498,6 +767,7 @@ def object_source(spec, models, points, processes=(), shared=None, atomic_types=
             + "import Verification.Paths (Paths)\nimport Verification.Steps\n\n"
             + f"{record(spec.name, members)}\n\nnew{spec.name} :: Proof {spec.name}\nnew{spec.name} = do\n"
             + f"    identity <- newID\n{initializers}    pure {spec.name} {{{fields_text}}}\n\n"
+            + with_constructor
             + program_block
             + "\n".join(methods)), compiler.entry_points
 
@@ -560,15 +830,124 @@ def scheduled_targets(line, keyword, slots, local=False):
 
 def main_body(section, processes, slots, shared, shared_model, models, local=False, root_compiled=()):
     root_compiled = set(root_compiled)
-    process_locals = {name: {prop.name for prop in spec.props} for name, spec in processes.items()}
+    def process_local_types(spec):
+        return {prop.name: normalize_type(prop.type_name) for prop in spec.props}
+    process_locals = {name: process_local_types(spec) for name, spec in processes.items()}
     called_types = set()
+    ref_imports = set()
     version = 0
+    temp_counter = 0
     bindings = {"global": "global0"}
+    local_types = {}
     local_versions = {}
     body = []
     assertions = []
     local_processes = {}
     started = set()
+    paths_by_model = model_paths(models, shared_model.name)
+    ref_paths = {}
+    for owner_name, spec in models.items():
+        owner_paths = paths_by_model.get(owner_name, [])
+        if len(owner_paths) == 1:
+            for ref in spec.refs:
+                ref_paths[ref.name] = (*owner_paths[0], *ref.path)
+
+    def append_steps(steps):
+        body.extend(f"    {step}" for step in steps)
+
+    def resolve_main_field(expr, compiler):
+        field = expr.value
+        base = expr.children[0]
+        if base.kind == "name" and base.value in process_locals:
+            if field == "id":
+                return "ID", f"({compiler.bindings[base.value]}.id)"
+            if field in process_locals[base.value]:
+                return (process_locals[base.value][field],
+                        f"({compiler.bindings[base.value]}.locals.{field})")
+        if (base.kind == "field" and base.children == (Expr("name", "global"),)
+                and base.value in process_locals):
+            if field == "id":
+                return "ID", f"({compiler.bindings['global']}.{base.value}.id)"
+            if field in process_locals[base.value]:
+                return (process_locals[base.value][field],
+                        f"({compiler.bindings['global']}.{base.value}.locals.{field})")
+        rooted = expr
+        while rooted.kind == "field":
+            rooted = rooted.children[0]
+        if rooted == Expr("name", "global"):
+            path = field_path(expr, compiler.line)
+            if not path or path[0] != shared.name or len(path) < 2:
+                raise compiler.line.error(
+                    f"main() must read a scalar field on global.{shared.name}")
+            model = shared_model
+            token = None
+            code = [compiler.bindings["global"], *path]
+            for index, part in enumerate(path[1:], start=1):
+                if model is None:
+                    if token == "String" and part == "len" and index == len(path) - 1:
+                        return "Int", f"({'.'.join(code)})"
+                    raise compiler.line.error(f"unsupported field access in main(): {part}")
+                if part == "id":
+                    if index != len(path) - 1:
+                        raise compiler.line.error(f"unsupported field access in main(): {field}")
+                    return "ID", ".".join(code)
+                prop = next((prop for prop in model.props if prop.name == part), None)
+                if prop is None or prop.is_array:
+                    raise compiler.line.error(f"unknown scalar field: {'.'.join(path)}")
+                token = normalize_type(prop.type_name)
+                child = models.get(prop.type_name)
+                if (child is not None and child.entry is None
+                        and child.alias_size is None and child.variants is None):
+                    if index == len(path) - 1:
+                        raise compiler.line.error(
+                            f"main() must read a scalar field, not global.{'.'.join(path)}")
+                    model = child
+                else:
+                    model = None
+            if model is not None or token is None or token not in VALUES:
+                raise compiler.line.error(f"unsupported field access in main(): {field}")
+            return token, ".".join(code)
+        token, base_code = compiler.compile(base)
+        if token in REF_TYPES:
+            info = REF_TYPES[token]
+            target = models.get(info.target)
+            if target is None:
+                raise compiler.line.error(f"unknown reference target: {info.target}")
+            if target.name != shared.type_name:
+                ref_imports.add(target.name)
+            prop = next((prop for prop in target.props if prop.name == field), None)
+            if prop is None:
+                raise compiler.line.error(f"unknown {target.name} field: {field}")
+            if prop.is_array:
+                raise compiler.line.error(f"reference field access requires a scalar field: {field}")
+            result_token = normalize_type(prop.type_name)
+            if (result_token not in VALUES or result_token in {"Unit", "ID"}
+                    or result_token in REF_TYPES):
+                raise compiler.line.error(f"unsupported reference field type: {prop.type_name}")
+            list_path = ref_paths.get(token)
+            if list_path is None:
+                raise compiler.line.error(
+                    f"reference {token} has no unique path from the shared root")
+            list_access = f"{compiler.bindings['global']}.{shared.name}"
+            list_access += "".join(f".{part}" for part in list_path)
+            refined = f"(Prelude.fst (refineBy (>= 0) ({base_code})))"
+            getter = f"(\\item -> item.{field})"
+            return (result_token,
+                    f"(Collections.selectAt {refined} (map {getter} {list_access}))")
+        if token == "String" and field == "len":
+            return "Int", f"({base_code}.len)"
+        raise compiler.line.error(f"unsupported field access in main(): {field}")
+
+    def compile_expression(expr, line):
+        nonlocal temp_counter
+        temp_counter += 1
+        prefix = f"main_{temp_counter}_"
+        compiler = InitializerCompiler(
+            line, bindings, local_types, models, prefix=prefix,
+            action_wrapper=lambda code: f"onPath ({code})",
+            field_resolver=resolve_main_field)
+        token, code = compiler.compile(expr)
+        return token, code, compiler.steps
 
     def field_path(expr, line):
         if expr.kind != "field":
@@ -615,9 +994,17 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
         if destination is not None and method.result == "Unit":
             raise line.error("a void method does not return a value")
         current = bindings["global"]
+        argument_codes = []
+        for arg, (_, expected) in zip(args, method.params):
+            token, code, steps = compile_expression(arg, line)
+            append_steps(steps)
+            if token == "_NullRef" and expected in REF_TYPES:
+                pass
+            elif token != expected:
+                raise line.error(f"{method.name} argument expects {expected}, got {token}")
+            argument_codes.append(code)
         call_path = receiver_path[:1] if receiver_model.name in root_compiled else receiver_path
-        parameters = [receiver_expression(current, call_path),
-                      *(render(arg, line, bindings, process_locals) for arg in args)]
+        parameters = [receiver_expression(current, call_path), *argument_codes]
         argument = f"({', '.join(parameters)})" if args else parameters[0]
         version += 1
         receiver = f"receiver{version}"
@@ -627,6 +1014,7 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
         body.append(f"    let {updated} = {update_expression(current, call_path, receiver)}")
         bindings["global"] = updated
         called_types.add(receiver_model.name)
+        return method.result
 
     lines = iter(section.flat_body())
     for line in lines:
@@ -645,13 +1033,16 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
                     raise line.error("tuple destructuring requires a method call")
                 local_versions["_tuple"] = local_versions.get("_tuple", 0) + 1
                 tuple_var = f"value{local_versions['_tuple']}_tuple"
-                emit_call(line, expr, tuple_var)
+                result_type = emit_call(line, expr, tuple_var)
+                if not isinstance(result_type, tuple) or len(result_type) != len(subnames):
+                    raise line.error(f"expected {len(subnames)} return values, got {result_type}")
                 subvars = []
-                for part in subnames:
+                for part, token in zip(subnames, result_type):
                     local_versions[part] = local_versions.get(part, 0) + 1
                     generated_sub = f"value{local_versions[part]}_{part}"
                     subvars.append(generated_sub)
                     bindings[part] = generated_sub
+                    local_types[part] = token
                 body.append(f"    let ({', '.join(subvars)}) = {tuple_var}")
                 continue
             match = re.fullmatch(r"let\s+([a-z][A-Za-z0-9_]*)\s*=\s*(.+)", text)
@@ -669,21 +1060,18 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
                 if not local:
                     raise line.error("local processes require a shared-only globals section")
                 local_processes[name] = process
-                process_locals[name] = {prop.name for prop in process.props}
+                process_locals[name] = process_local_types(process)
                 body.append(f"    {generated} <- onPath {process.name}.new{process.name}")
             elif expr.kind == "name" and expr.value in local_processes:
                 raise line.error("use the original process name instead of a process alias")
             elif expr.kind == "call" and expr.children[0].kind == "field":
-                emit_call(line, expr, generated)
+                token = emit_call(line, expr, generated)
+                local_types[name] = token
             else:
-                value = render(expr, line, bindings, process_locals)
-                proof_constructor = (expr.kind == "call" and expr.children[0].kind == "name"
-                                     and expr.children[0].value in CONSTRUCTORS
-                                     and expr.children[0].value != "repeatByte")
-                if proof_constructor:
-                    body.append(f"    {generated} <- onPath {value}")
-                else:
-                    body.append(f"    let {generated} = {value}")
+                token, value, steps = compile_expression(expr, line)
+                append_steps(steps)
+                body.append(f"    let {generated} = {value}")
+                local_types[name] = token
             bindings[name] = generated
         elif text.startswith("START "):
             available = {name: name for name in local_processes} if local else slots
@@ -721,8 +1109,13 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
             arity = 2 if name == "ensures_when" else 1
             if call.kind != "call" or call.children[0] != Expr("name", name) or len(call.children) != arity + 1:
                 raise line.error(f"expected {name}({'condition, ' if arity == 2 else ''}assertion)")
-            predicates = [f"(Atomic.asPredicate {render(arg, line, bindings, process_locals)})"
-                          for arg in call.children[1:]]
+            predicates = []
+            for arg in call.children[1:]:
+                token, code, steps = compile_expression(arg, line)
+                append_steps(steps)
+                if token != "Bool":
+                    raise line.error(f"{name} expects a Bool expression, got {token}")
+                predicates.append(f"(Atomic.asPredicate {code})")
             result = f"guardAssertion {' '.join(predicates)}" if arity == 2 else predicates[0]
             assertion = f"assertion{line.number}"
             body.append(f"    let {assertion} = {result}")
@@ -732,7 +1125,7 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
         else:
             raise line.error("unsupported statement in main()")
     body.append(f"    pure [{', '.join(assertions)}]")
-    return "\n".join(body), called_types, local_processes
+    return "\n".join(body), called_types, local_processes, ref_imports
 
 
 def verification_sections(path):
@@ -897,10 +1290,12 @@ def main_source(path, globals_, scenarios, models, template, replay_object, root
     shared_field = shared[0]
     scene_bodies, called_types, trace_slots = [], set(), set(slots.values())
     for name, section in scenarios:
-        body, calls, local_processes = main_body(section, processes, slots, shared_field,
-                                                models[shared_field.type_name], models, local, root_compiled)
+        body, calls, local_processes, ref_imports = main_body(
+            section, processes, slots, shared_field,
+            models[shared_field.type_name], models, local, root_compiled)
         scene_bodies.append((name, body))
         called_types.update(calls)
+        called_types.update(ref_imports)
         process_types.update(spec.name for spec in local_processes.values())
         trace_slots.update(local_processes)
     active_processes = [models[name] for name in sorted(process_types)]

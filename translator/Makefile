@@ -17,10 +17,13 @@ ifneq ($(filter-out $(TEST_CASES),$(SELECTED_CASES)),)
 $(error Unknown translator test case: $(CASE). Run `make -C translator list-tests` for available cases)
 endif
 
-.PHONY: test spec-test list-tests prepare-Schedule prepare-SpinLock prepare-AtomicCalls prepare-References
+.PHONY: test error-tests spec-test list-tests prepare-Schedule prepare-SpinLock prepare-AtomicCalls prepare-References
 
-test: $(addprefix prepare-,$(SELECTED_CASES))
+test: error-tests $(addprefix prepare-,$(SELECTED_CASES))
 	cd .. && $(CABAL) $(CABAL_ARGS) test --builddir="$(CABAL_BUILDDIR)" $(foreach name,$(SELECTED_CASES),$(SUITE_$(name))) --test-show-details=direct
+
+error-tests:
+	cd .. && $(PYTHON) translator/test_translate_errors.py
 
 prepare-Schedule:
 	cd .. && $(PYTHON) translator/translate.py translator/test/schedule build/translator-test/schedule
