@@ -531,6 +531,8 @@ def member_type(prop, models):
 def is_pure_initializer(prop):
     if prop.initializer.kind == "integer":
         return normalize_type(prop.type_name) == "Int"
+    if prop.initializer.kind == "name" and prop.initializer.value == "NullRef":
+        return prop.type_name in REF_TYPES
     return (prop.initializer.kind == "name"
             and prop.initializer.value in {"True", "False"}
             and normalize_type(prop.type_name) == "Bool")

@@ -218,12 +218,14 @@ class Compiler:
         self.array_sizes = {}
         self.list_models = {}
         self.lambda_items = {}
+        self.ref_method_list = {}
         self.next_label = 0
         self.next_alloc = 0
         self.collect(root_model if root_model is not None else root, ())
         self.collect_process_locals()
         if collect_value_objects:
             self.collect_value_objects()
+            self.collect_ref_methods()
 
     def element_size(self, model):
         if model is not None and getattr(model, "alias_size", None) is not None:
@@ -303,6 +305,26 @@ class Compiler:
                 continue
             path = ("$value", name)
             self.receivers[path] = model
+            for section in model.methods:
+                method = signature(section)
+                key = (path, method.name)
+                if key in self.methods:
+                    raise section.header.error(f"duplicate method: {method.name}")
+                self.methods[key] = (method, self.label())
+
+    def collect_ref_methods(self):
+        for ref_name, info in REF_TYPES.items():
+            model = self.models.get(info.target)
+            if model is None:
+                continue
+            path = ("$ref", model.name)
+            if path in self.receivers:
+                continue
+            matches = self.ref_list_paths(info)
+            if len(matches) != 1:
+                continue
+            self.receivers[path] = model
+            self.ref_method_list[path] = matches[0]
             for section in model.methods:
                 method = signature(section)
                 key = (path, method.name)
@@ -420,6 +442,32 @@ class Compiler:
         if token in UNION_TYPES:
             return element
         return f"({VALUES[token][1]} {element})"
+
+    def is_ref_path(self, path):
+        return bool(path) and path[0] == "$ref"
+
+    def ref_method_list_path(self, path):
+        return self.ref_method_list[path[:-1]]
+
+    def ref_method_read(self, path, token, reads):
+        list_path = self.ref_method_list_path(path)
+        field = path[-1]
+        index_code = f"(Prelude.fst (refineBy (>= 0) (asRef (get \"self\" frame))))"
+        code = f"(Collections.selectAt {index_code} (map (\\item -> item.{field}) {self.access(list_path)}))"
+        reads.append(list_path)
+        return code
+
+    def ref_method_write(self, path, token, value_code, line):
+        list_path = self.ref_method_list_path(path)
+        field = path[-1]
+        model = self.receivers[path[:-1]]
+        index_code = f"(Prelude.fst (refineBy (>= 0) (asRef (get \"self\" frame))))"
+        getter = f"(\\item -> item.{field})"
+        setter = f"(\\value item -> item {{{model.name}.{field} = value}})"
+        updated = (f"(Collections.updateFieldAt {index_code} {getter} {setter} "
+                   f"{value_code} {self.access(list_path)})")
+        self.shared(line, "write-" + ".".join((*list_path, field)),
+                    f"({self.update(list_path, updated)}, frame)")
 
     def update(self, path, value):
         def replace(parent, remaining):
@@ -545,6 +593,8 @@ class Compiler:
                 return token, self.local_read(path, token)
             if self.is_value_path(path):
                 return token, self.value_read(path, token, line)
+            if self.is_ref_path(path):
+                return token, self.ref_method_read(path, token, reads)
             reads.append(path)
             return token, self.access(path)
         if kind == "index":
@@ -744,6 +794,9 @@ class Compiler:
                 if base_token in VALUE_OBJECTS:
                     return self.value_call(base_token, base_key, callee.value, args,
                                            env, receiver, line, destination)
+                if base_token in REF_TYPES:
+                    return self.ref_method_call(base_token, base_key, callee.value, args,
+                                                env, receiver, line, destination)
             target = self.object_path(callee.children[0], receiver, line)
             name = callee.value
         else:
@@ -798,6 +851,26 @@ class Compiler:
         path = ("$value", obj_name)
         if (path, name) not in self.methods:
             raise line.error(f"unknown method: {obj_name}.{name}")
+        method, label = self.methods[path, name]
+        values = [self.expression(arg, env, receiver, line)[:2] for arg in args]
+        if [token for token, _ in values] != [token for _, token in method.params]:
+            raise line.error(f"arguments do not match {name}({', '.join(token for _, token in method.params)})")
+        if destination and method.result == "Unit":
+            raise line.error("a void method does not return a value")
+        self_arg = f"({quoted('self')}, {local_function('get ' + quoted(base_key) + ' frame')})"
+        arguments = ", ".join([self_arg] + [
+            f"({quoted('arg_' + pname)}, {local_function(self.pack(token, code))})"
+            for (pname, _), (token, code) in zip(method.params, values)])
+        instruction = f"Call {label} [{arguments}]"
+        instruction += f" (Just {quoted(destination)})" if destination else " Nothing"
+        self.emit(instruction)
+        return method.result
+
+    def ref_method_call(self, ref_name, base_key, name, args, env, receiver, line, destination):
+        target = REF_TYPES[ref_name].target
+        path = ("$ref", target)
+        if (path, name) not in self.methods:
+            raise line.error(f"unknown method: {ref_name}.{name}")
         method, label = self.methods[path, name]
         values = [self.expression(arg, env, receiver, line)[:2] for arg in args]
         if [token for token, _ in values] != [token for _, token in method.params]:
@@ -1013,6 +1086,8 @@ class Compiler:
                     local_receiver = (base == Expr("name", "current")
                                       or (base == Expr("name", "self") and receiver is not None
                                           and receiver[0:1] == ("current",)))
+                    ref_receiver = (base == Expr("name", "self") and receiver is not None
+                                    and receiver[0:1] == ("$ref",))
                     if direct_current:
                         field = lhs_expr.value
                         expected = self.current_locals.get(field)
@@ -1035,6 +1110,13 @@ class Compiler:
                         token = self.bind_expression(expression(line, rhs), env, receiver, line, key)
                         if expected != token:
                             raise line.error(f"expected {expected} for {'.'.join(path)}, got {token}")
+                    elif ref_receiver:
+                        path = self.object_path(lhs_expr, receiver, line)
+                        expected = self.field_type(path, line)
+                        token, code, _ = self.expression(expression(line, rhs), env, receiver, line)
+                        if expected != token or token == "ID":
+                            raise line.error(f"expected writable {expected} field")
+                        self.ref_method_write(path, token, code, line)
                     else:
                         if base == Expr("name", "self") and receiver is None:
                             raise line.error("self is only available in shared object methods; use current.<field> for process locals or global.<object> for shared objects")
