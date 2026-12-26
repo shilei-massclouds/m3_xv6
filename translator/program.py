@@ -91,13 +91,39 @@ def is_object_model(name, models):
     return None
 
 
+def array_element_token(prop, models):
+    name = prop.type_name
+    if name in STRING_TYPES:
+        return "String"
+    if name in UNION_TYPES:
+        return name
+    if name in REF_TYPES:
+        return name
+    token = normalize_type(name)
+    if token in VALUES and token not in {"Unit", "ID"}:
+        return token
+    return None
+
+
 def local_model_leaves(model, models, path=(), ancestors=()):
-    """Flatten an object model used as a process local into scalar leaves."""
+    """Flatten an object model used as a process local into scalar leaves.
+
+    A list property of primitives or references is flattened into one leaf per
+    element, with the element index recorded as an integer in the access path."""
     chain = (*ancestors, model.name)
     leaves = [((*path, "id"), "ID")]
     for prop in model.props:
         if prop.is_array:
-            raise prop.line.error("model-typed process locals cannot contain list properties")
+            token = array_element_token(prop, models)
+            if token is None:
+                raise prop.line.error(
+                    "model-typed process local lists must contain primitive or reference elements")
+            count = prop.array_count
+            if not isinstance(count, int):
+                raise prop.line.error("model-typed process local lists must have a literal count")
+            for index in range(count):
+                leaves.append(((*path, prop.name, index), token))
+            continue
         token = normalize_type(prop.type_name)
         if prop.type_name in STRING_TYPES:
             token = "String"
@@ -248,6 +274,8 @@ class Compiler:
                     self.array_sizes[(*path, prop.name)] = size
                 elif element is not None and element.entry is None:
                     self.list_models[(*path, prop.name)] = element
+                elif array_element_token(prop, self.models) is not None:
+                    pass  # primitive/reference list (flattened for model locals)
                 else:
                     raise prop.line.error(
                         f"array element {prop.type_name} must be a fixed-length string or object model")

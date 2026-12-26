@@ -12,7 +12,7 @@ from string import Template
 from syntax import Expr, IDENTIFIER, Line, Section, SpecError, expression, sections, spec_imports
 from program import (Compiler, TYPES, VALUES, signature, register_string_type, register_ref_type,
                      register_union_type, register_value_object, normalize_type, local_model_leaves,
-                     STRING_TYPES, REF_TYPES, UNION_TYPES, VALUE_OBJECTS)
+                     array_element_token, STRING_TYPES, REF_TYPES, UNION_TYPES, VALUE_OBJECTS)
 
 
 CONSTRUCTORS = {"newInt": ("newIntToken", 0), "newIntAtLeast": ("newIntTokenAtLeast", 1),
@@ -519,13 +519,31 @@ def member_type(prop, models):
         element = models.get(prop.type_name)
         if element is not None and element.alias_size is not None:
             return "Strings.StringToken"
-        model = models.get(prop.type_name)
-        if model is None:
-            raise prop.line.error(f"unknown array element type: {prop.type_name}")
-        return f"[{model.name}.{model.name}]"
+        if element is not None and element.entry is None and element.variants is None:
+            return f"[{element.name}.{element.name}]"
+        token = normalize_type(prop.type_name)
+        if token in VALUES and token not in {"Unit", "ID"}:
+            return f"[{haskell_type(prop.type_name, prop.line)}]"
+        raise prop.line.error(f"unknown array element type: {prop.type_name}")
     if prop.type_name in STRING_TYPES:
         return "Strings.StringToken"
     return haskell_type(prop.type_name, prop.line)
+
+
+def access_path(parts):
+    return "".join(f".{part}" if isinstance(part, str) else f" !! {part}" for part in parts)
+
+
+def key_path(parts):
+    return ".".join(str(part) for part in parts)
+
+
+def is_pure_element(expr):
+    if expr.kind == "integer":
+        return True
+    if expr.kind == "name":
+        return expr.value in {"NullRef", "True", "False"}
+    return False
 
 
 def is_pure_initializer(prop):
@@ -533,9 +551,27 @@ def is_pure_initializer(prop):
         return normalize_type(prop.type_name) == "Int"
     if prop.initializer.kind == "name" and prop.initializer.value == "NullRef":
         return prop.type_name in REF_TYPES
-    return (prop.initializer.kind == "name"
+    if (prop.initializer.kind == "name"
             and prop.initializer.value in {"True", "False"}
-            and normalize_type(prop.type_name) == "Bool")
+            and normalize_type(prop.type_name) == "Bool"):
+        return True
+    if prop.is_array and (prop.type_name in REF_TYPES
+                          or normalize_type(prop.type_name) in VALUES):
+        init = prop.initializer
+        entries = []
+        if init.kind == "list":
+            entries = init.children
+        elif init.kind == "call" and init.children[0] == Expr("name", "newList"):
+            args = init.children[1:]
+            if len(args) == 1 and args[0].kind == "list":
+                entries = args[0].children
+            elif len(args) == 2 and args[1].kind == "list":
+                entries = args[1].children
+            elif len(args) == 2:
+                entries = [args[1]]
+        if entries and all(is_pure_element(entry) for entry in entries):
+            return True
+    return False
 
 
 def initialized_props(props, models):
@@ -634,7 +670,45 @@ def initialized_props(props, models):
                         action = compiled_action(homogeneous)
                         value = f"sequence (replicate {prop.array_count} ({action}))"
             else:
-                raise prop.line.error(f"array element {prop.type_name} must be a fixed-length string or object model")
+                element_token = array_element_token(prop, models)
+                if element_token is None:
+                    raise prop.line.error(
+                        f"array element {prop.type_name} must be a fixed-length string, object model, primitive or reference")
+                count = prop.array_count
+                if not isinstance(count, int):
+                    raise prop.line.error("primitive/ref list count must be a literal")
+                init = prop.initializer
+                entries = None
+                homogeneous = None
+                if init.kind == "list":
+                    entries = init.children
+                elif init.kind == "call" and init.children[0] == Expr("name", "newList"):
+                    args = init.children[1:]
+                    if len(args) == 1 and args[0].kind == "list":
+                        entries = args[0].children
+                    elif len(args) == 2 and args[1].kind == "list":
+                        entries = args[1].children
+                    elif len(args) == 2:
+                        homogeneous = args[1]
+                    else:
+                        raise prop.line.error("expected newList(N, init) or newList([...])")
+                else:
+                    raise prop.line.error("expected newList(N, init) or newList([...])")
+                if entries is not None:
+                    if len(entries) != count:
+                        raise prop.line.error(
+                            f"list initializer has {len(entries)} elements, expected {count}")
+                    items = [render(entry, prop.line, bindings) for entry in entries]
+                    if any(proof_expression(entry) for entry in entries):
+                        value = "sequence [" + ", ".join(items) + "]"
+                    else:
+                        value = "[" + ", ".join(items) + "]"
+                else:
+                    item = render(homogeneous, prop.line, bindings)
+                    if proof_expression(homogeneous):
+                        value = f"sequence (replicate {count} ({item}))"
+                    else:
+                        value = f"replicate {count} ({item})"
         elif prop.type_name in STRING_TYPES:
             expected = Expr("call", children=(Expr("name", f"new{prop.type_name}"),))
             if prop.initializer != expected:
@@ -832,8 +906,8 @@ def process_source(spec, shared, models, entry_point):
         if prop.name in model_locals:
             _, leaves = model_locals[prop.name]
             for relpath, token in leaves:
-                key = ".".join(("current", prop.name, *relpath))
-                source = f"initial_{prop.name}." + ".".join(relpath)
+                key = key_path(("current", prop.name, *relpath))
+                source = f"({f'initial_{prop.name}{access_path(relpath)}'})"
                 binding_items.append(f"({json.dumps(key)}, {packed(token, source)})")
         else:
             token = types[prop.name]
@@ -848,13 +922,20 @@ def process_source(spec, shared, models, entry_point):
         return f"VM.{function}"
 
     def leaf_value(local_name, relpath, token):
-        key = ".".join(("current", local_name, *relpath))
-        source = ".".join((f"proc.locals.{local_name}", *relpath))
+        key = key_path(("current", local_name, *relpath))
+        source = f"({f'proc.locals.{local_name}{access_path(relpath)}'})"
         return f"maybe {source} {unpack(token)} (VM.completedLocal {json.dumps(key)} final)"
 
     def model_value(model, local_name, relpath=()):
         values = [leaf_value(local_name, (*relpath, "id"), "ID")]
         for prop in model.props:
+            if prop.is_array:
+                token = array_element_token(prop, models)
+                count = prop.array_count
+                elements = [leaf_value(local_name, (*relpath, prop.name, i), token)
+                            for i in range(count)]
+                values.append("[" + ", ".join(elements) + "]")
+                continue
             child = local_model_for_prop(prop, models)
             if child is not None:
                 values.append(model_value(child, local_name, (*relpath, prop.name)))

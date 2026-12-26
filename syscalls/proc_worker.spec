@@ -1,5 +1,6 @@
 locals:
     trap_frame: TrapFrame = newTrapFrame()
+    ofiles: Ofiles = newOfiles()
     fd: Int = newInt()
 
 entry():

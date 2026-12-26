@@ -1,5 +1,6 @@
 props:
     value: Int = newInt()
+    vals: [Int] = newList(2, 0)
 
 read_value() -> Int:
     let v = self.value
