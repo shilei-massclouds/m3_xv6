@@ -488,6 +488,21 @@ class Compiler:
             frame = f"bind {key} {self.pack(token, f'(updated !! {i})')} ({frame})"
         self.emit(f"Local (\\frame -> let updated = {updated} in {frame})")
 
+    def list_ref_type(self, target, line):
+        element = self.list_models[target]
+        candidates = [name for name, info in REF_TYPES.items()
+                      if info.target == element.name and target in self.ref_list_paths(info)]
+        if len(candidates) != 1:
+            raise line.error(f"expected one ListItemRef declaration for list {'.'.join(target)}")
+        return candidates[0]
+
+    def list_count(self, target, line):
+        model = self.receivers.get(target[:-1])
+        prop = next((p for p in model.props if p.name == target[-1]), None)
+        if prop is None or not prop.is_array or not isinstance(prop.array_count, int):
+            raise line.error(f"list has no literal count: {'.'.join(target)}")
+        return prop.array_count
+
     def is_value_path(self, path):
         return bool(path) and path[0] == "$value"
 
@@ -649,6 +664,17 @@ class Compiler:
                 if base_token in REF_TYPES:
                     return self.ref_field_code(base_token, key, value, line, reads)
             if value == "len":
+                list_path = None
+                if terms[0].kind == "field":
+                    try:
+                        list_path = self.object_path(terms[0], receiver, line)
+                    except SpecError:
+                        list_path = None
+                if list_path is not None and list_path in self.list_models:
+                    return "Int", str(self.list_count(list_path, line))
+                if list_path is not None and self.is_local_list(list_path):
+                    _, count = self.local_list_info(list_path, line)
+                    return "Int", str(count)
                 token, code = sub(terms[0])
                 expect(token, "String")
                 return "Int", f"({code}.len)"
@@ -672,6 +698,14 @@ class Compiler:
                 if index_token != "Int" and index_token not in REF_TYPES:
                     expect(index_token, "Int")
                 return element_token, f"(Collections.selectAt {index_code} {self.local_list_read(array_path, element_token, count)})"
+            if array_path in self.list_models:
+                ref_type = self.list_ref_type(array_path, line)
+                index_token, index_code = sub(terms[1])
+                if index_token != "Int" and index_token not in REF_TYPES:
+                    expect(index_token, "Int")
+                refined = f"(Prelude.fst (refineBy (>= 0) {index_code}))"
+                reads.append(array_path)
+                return ref_type, refined
             size = self.array_sizes.get(array_path)
             if size is None:
                 raise line.error("indexing a non-array field")
@@ -826,15 +860,7 @@ class Compiler:
         if destination is None:
             raise line.error("find must be bound with let")
         element = self.list_models[target]
-        candidates = []
-        for name, info in REF_TYPES.items():
-            if info.target != element.name:
-                continue
-            if target in self.ref_list_paths(info):
-                candidates.append(name)
-        if len(candidates) != 1:
-            raise line.error(f"expected one ListItemRef declaration for list {'.'.join(target)}")
-        ref_type = candidates[0]
+        ref_type = self.list_ref_type(target, line)
         parameter = args[0].value
         if parameter in {"self", "current", "global"}:
             raise line.error(f"reserved lambda parameter: {parameter}")
