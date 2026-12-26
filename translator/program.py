@@ -26,6 +26,8 @@ UNION_TYPES = {}
 VALUE_OBJECTS = {}
 # Internal marker for the null reference literal, shared across all ref types.
 VALUES["_NullRef"] = ("VRef", "asRef")
+# The result of find on a primitive/reference list: a positional index.
+VALUES["Maybe<Int>"] = ("VMaybeRef", "asMaybeRef")
 
 
 def register_string_type(name, size):
@@ -244,6 +246,7 @@ class Compiler:
         self.array_sizes = {}
         self.list_models = {}
         self.lambda_items = {}
+        self.lambda_raw = {}
         self.ref_method_list = {}
         self.next_label = 0
         self.next_alloc = 0
@@ -443,13 +446,47 @@ class Compiler:
         return bool(path) and path[0] == "current"
 
     def local_key(self, path):
-        return ".".join(path)
+        return ".".join(str(part) for part in path)
 
     def local_read(self, path, token):
         key = quoted(self.local_key(path))
         if token in UNION_TYPES:
             return f"(get {key} frame)"
         return f"({VALUES[token][1]} (get {key} frame))"
+
+    def is_local_list(self, path):
+        if not self.is_local_path(path) or len(path) < 2:
+            return False
+        model = self.receivers.get(path[:-1])
+        if model is None:
+            return False
+        prop = next((p for p in model.props if p.name == path[-1]), None)
+        return prop is not None and prop.is_array
+
+    def local_list_info(self, path, line):
+        model = self.receivers.get(path[:-1])
+        prop = next((p for p in model.props if p.name == path[-1]), None)
+        if prop is None or not prop.is_array:
+            raise line.error(f"unknown list: {'.'.join(str(p) for p in path)}")
+        token = array_element_token(prop, self.models)
+        count = prop.array_count
+        if token is None or not isinstance(count, int):
+            raise line.error(f"unsupported list element type: {prop.type_name}")
+        return token, count
+
+    def local_list_read(self, path, token, count):
+        leaves = [self.local_read((*path, i), token) for i in range(count)]
+        return "[" + ", ".join(leaves) + "]"
+
+    def local_list_update(self, path, index_code, value_code, token, count):
+        list_code = self.local_list_read(path, token, count)
+        updated = (f"(Collections.updateFieldAt {index_code} (\\x -> x) (\\v _ -> v) "
+                   f"{value_code} {list_code})")
+        frame = "frame"
+        for i in reversed(range(count)):
+            key = quoted(self.local_key((*path, i)))
+            frame = f"bind {key} {self.pack(token, f'(updated !! {i})')} ({frame})"
+        self.emit(f"Local (\\frame -> let updated = {updated} in {frame})")
 
     def is_value_path(self, path):
         return bool(path) and path[0] == "$value"
@@ -590,6 +627,8 @@ class Compiler:
                 if token in UNION_TYPES or token in VALUE_OBJECTS:
                     return token, f"(get {quoted(key)} frame)"
                 return token, f"({VALUES[token][1]} (get {quoted(key)} frame))"
+            if value in self.lambda_raw:
+                return self.lambda_raw[value], "item"
             raise line.error(f"unknown local: {value}")
         if kind == "field":
             if terms == (Expr("name", "current"),):
@@ -627,6 +666,12 @@ class Compiler:
             return token, self.access(path)
         if kind == "index":
             array_path = self.object_path(terms[0], receiver, line)
+            if self.is_local_list(array_path):
+                element_token, count = self.local_list_info(array_path, line)
+                index_token, index_code = sub(terms[1])
+                if index_token != "Int" and index_token not in REF_TYPES:
+                    expect(index_token, "Int")
+                return element_token, f"(Collections.selectAt {index_code} {self.local_list_read(array_path, element_token, count)})"
             size = self.array_sizes.get(array_path)
             if size is None:
                 raise line.error("indexing a non-array field")
@@ -811,6 +856,34 @@ class Compiler:
         self.shared(line, "read-" + ".".join(target), f"(shared, {binding})")
         return maybe_token
 
+    def local_list_find(self, target, args, env, receiver, line, destination):
+        if len(args) != 1 or args[0].kind != "lambda":
+            raise line.error("find expects a single lambda argument")
+        if destination is None:
+            raise line.error("find must be bound with let")
+        element_token, count = self.local_list_info(target, line)
+        parameter = args[0].value
+        if parameter in {"self", "current", "global"}:
+            raise line.error(f"reserved lambda parameter: {parameter}")
+        body = args[0].children[0]
+        saved = self.lambda_raw
+        self.lambda_raw = {**saved, parameter: element_token}
+        try:
+            reads = []
+            token, bool_code = self.value(body, env, receiver, line, reads)
+        finally:
+            self.lambda_raw = saved
+        if token != "Bool":
+            raise line.error("find lambda must return Bool")
+        if reads:
+            raise line.error("find lambda cannot read shared fields directly")
+        maybe_token = "Maybe<Int>"
+        list_code = self.local_list_read(target, element_token, count)
+        found_code = f"(Collections.findIndex (\\item -> {bool_code}) {list_code})"
+        binding = f"bind {quoted(destination)} {self.pack(maybe_token, found_code)} frame"
+        self.emit(f"Local (\\frame -> {binding})")
+        return maybe_token
+
     def call(self, expr, env, receiver, line, destination=None):
         if expr.kind != "call":
             raise line.error("expected a method call")
@@ -834,6 +907,10 @@ class Compiler:
             if name == "find":
                 return self.find_call(target, args, env, receiver, line, destination)
             raise line.error(f"unsupported list method: {name}")
+        if self.is_local_list(target):
+            if name == "find":
+                return self.local_list_find(target, args, env, receiver, line, destination)
+            raise line.error(f"unsupported local list method: {name}")
         if target and target not in self.receivers and self.field_type(target, line) == "AtomicBool":
             expected_count = {"swap": 1, "store": 1}.get(name)
             if expected_count is None or len(args) != expected_count:
@@ -943,7 +1020,7 @@ class Compiler:
             if not (token.startswith(MAYBE_PREFIX) and token.endswith(">")):
                 continue
             ref_type = token[len(MAYBE_PREFIX):-1]
-            if ref_type not in REF_TYPES:
+            if ref_type not in REF_TYPES and ref_type != "Int":
                 continue
             return call.children[1].value, ref_type, other
         return None
@@ -970,8 +1047,9 @@ class Compiler:
                               f"(\\frame -> Atomic.asPredicate (fst {maybe_code})) {yes} {no}")
                     self.mark(yes)
                     ref_key = f"pattern_{line.path.stem}_{line.number}_{ref_name}"
+                    packer = "VInt" if ref_type == "Int" else "VRef"
                     self.emit(f"Local (\\frame -> bind {quoted(ref_key)} "
-                              f"(VRef (snd {maybe_code})) frame)")
+                              f"({packer} (snd {maybe_code})) frame)")
                     yes_env = {**env, ref_name: (ref_type, ref_key)}
                     yes_falls = self.block(statement.yes, yes_env, receiver, result_type)
                     if yes_falls:
@@ -1088,6 +1166,16 @@ class Compiler:
                     lhs, rhs = array_assignment.groups()
                     lhs_expr = expression(line, lhs)
                     array_path = self.object_path(lhs_expr.children[0], receiver, line)
+                    if self.is_local_list(array_path):
+                        element_token, count = self.local_list_info(array_path, line)
+                        index_token, index_code = self.expression(lhs_expr.children[1], env, receiver, line)[:2]
+                        if index_token != "Int" and index_token not in REF_TYPES:
+                            raise line.error("array index must be Int")
+                        token, value_code, _ = self.expression(expression(line, rhs), env, receiver, line)
+                        if token != element_token:
+                            raise line.error(f"array element must be {element_token}")
+                        self.local_list_update(array_path, index_code, value_code, element_token, count)
+                        continue
                     size = self.array_sizes.get(array_path)
                     if size is None:
                         raise line.error("indexing a non-array field")

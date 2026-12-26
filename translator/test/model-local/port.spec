@@ -14,3 +14,11 @@ bump(delta: Int) -> Int:
 read_global() -> Int:
     let flag = global.flag
     RETURN flag
+
+set_first(v: Int) -> Int:
+    let maybe = self.vals.find(\x -> x == 0)
+    IF Just(idx) == maybe:
+        self.vals[idx] = v
+        let read_back = self.vals[idx]
+        RETURN read_back
+    RETURN -1

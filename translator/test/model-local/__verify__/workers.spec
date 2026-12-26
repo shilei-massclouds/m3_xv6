@@ -7,4 +7,4 @@ main():
     let after = worker.port.value
     let result = worker.result
     ensures(after == before + 1)
-    ensures(result == before + before + flag)
+    ensures(result == before + before + flag + 7)

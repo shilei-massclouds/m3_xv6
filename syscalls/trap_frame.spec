@@ -14,5 +14,6 @@ sys_open() -> Int:
     let file_ref = global.file_table.alloc()
     IF file_ref /= NullRef:
         file_ref.setup(inode_ref)
-        RETURN omode
+        let fd = current.ofiles.alloc(file_ref)
+        RETURN fd
     RETURN -1
