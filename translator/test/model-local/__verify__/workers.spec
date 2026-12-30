@@ -6,5 +6,5 @@ main():
     JOIN worker
     let after = worker.port.value
     let result = worker.result
-    ensures(after == before + 1)
-    ensures(result == before + before + flag + 7)
+    assert(after == before + 1)
+    assert(result == before + before + flag + 7)

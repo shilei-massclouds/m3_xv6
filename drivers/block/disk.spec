@@ -19,7 +19,7 @@ write(index: Int, sector: Sector) -> Int:
 
     self.sectors[index] = sector
     let read_back = self.sectors[index]
-    ensures(read_back == sector)
+    assert(read_back == sector)
     RETURN 0
 
 rw(index: Int, isWriting: Bool) -> (Int, Block):

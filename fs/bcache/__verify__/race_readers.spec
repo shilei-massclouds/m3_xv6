@@ -11,7 +11,7 @@ main():
     let bytes0 = proc0.bytes
     let bytes1 = proc1.bytes
 
-    ensures(
+    assert(
         index0 != index1 ||
         bytes0 == bytes1
     )

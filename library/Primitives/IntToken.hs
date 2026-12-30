@@ -10,6 +10,7 @@ module Primitives.IntToken
     , falseIntToken
     , input
     , assume
+    , negatePredicate
     , TokenRefinement(refineBy)
     , Assertion(ensure)
     , checkProof

@@ -26,7 +26,7 @@ write(bytes: String, offset: Int) -> Int:
     self.content = padded_content[0:offset] ++ bytes ++ padded_content[new_offset:]
     let new_content = self.content
 
-    ensures(
+    assert(
         new_content == padded_content[0:offset] ++ bytes ++ padded_content[new_offset:]
     )
 

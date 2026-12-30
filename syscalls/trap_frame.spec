@@ -1,19 +1,19 @@
 props:
-    a0: Reg = Reg.String(newString())
-    a1: Reg = Reg.Int(newInt())
+    a0: Reg = Reg.emptyReg()
+    a1: Reg = Reg.emptyReg()
 
 sys_open() -> Int:
-    let a0 = self.a0
-    let a1 = self.a1
-    let path = toString(a0)
-    let omode = toInt(a1)
+    let path = self.a0.toString()
+    let omode = self.a1.toInt()
 
     let namei = newNameI(path)
-    let inode_ref = namei.go()
+    let inode_ref = namei.toInode()
 
     let file_ref = global.file_table.alloc()
     IF file_ref /= NullRef:
-        file_ref.setup(inode_ref)
         let fd = current.ofiles.alloc(file_ref)
+        file_ref.setup(inode_ref)
+        self.a0 = Reg.Int(fd)
         RETURN fd
+    self.a0 = Reg.Int(-1)
     RETURN -1

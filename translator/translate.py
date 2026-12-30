@@ -12,7 +12,8 @@ from string import Template
 from syntax import Expr, IDENTIFIER, Line, Section, SpecError, expression, sections, spec_imports
 from program import (Compiler, TYPES, VALUES, signature, register_string_type, register_ref_type,
                      register_union_type, register_value_object, normalize_type, local_model_leaves,
-                     array_element_token, STRING_TYPES, REF_TYPES, UNION_TYPES, VALUE_OBJECTS)
+                     array_element_token, STRING_TYPES, REF_TYPES, UNION_TYPES, VALUE_OBJECTS,
+                     canonical_union_variant, union_payload_variant)
 
 
 CONSTRUCTORS = {"newInt": ("newIntToken", 0), "newIntAtLeast": ("newIntTokenAtLeast", 1),
@@ -58,6 +59,7 @@ class Model:
     alias_size: int | None = None
     variants: tuple | None = None
     refs: tuple = ()
+    list_like: str | None = None
 
 
 @dataclass(frozen=True)
@@ -70,8 +72,16 @@ class SharedRoot:
 class Conditional:
     line: Line
     condition: Expr
-    yes: list[Line | Conditional]
-    no: list[Line | Conditional]
+    yes: list
+    no: list
+
+
+@dataclass(frozen=True)
+class LowerIf:
+    line: Line
+    condition: Expr
+    yes: list
+    no: list
 
 
 def module_name(path):
@@ -190,18 +200,29 @@ def model(path, name):
         if len(blocks) != 1:
             raise blocks[1].header.error("a union declaration must stand alone")
         return Model(name, [], [], None, variants=union_variants(blocks[0], name))
-    if blocks[0].header.text not in {"props:", "locals:"}:
-        raise SpecError(f"{path}: expected a props or locals section")
+    if blocks[0].header.text not in {"props:", "locals:", "current:"}:
+        raise SpecError(f"{path}: expected a props, locals, or current section")
     declaration = blocks[0].header.text
     props = fields(blocks[0])
     methods = []
     entry = None
     refs = ()
+    list_like = None
     rest = blocks[1:]
     if rest and rest[0].header.text == "refs:":
         if declaration != "props:":
             raise rest[0].header.error("refs: is only supported on shared object models")
         refs = parse_refs(rest[0])
+        rest = rest[1:]
+    if rest and rest[0].header.text == "list-like:":
+        if declaration != "props:":
+            raise rest[0].header.error("list-like: is only supported on shared object models")
+        body = rest[0].flat_body()
+        if len(body) != 1 or not re.fullmatch(r"[a-z][A-Za-z0-9_]*", body[0].text):
+            raise rest[0].header.error("list-like: expects a single list property name")
+        list_like = body[0].text
+        if list_like not in {prop.name for prop in props if prop.is_array}:
+            raise body[0].error(f"list-like property must be a declared list: {list_like}")
         rest = rest[1:]
     for section in rest:
         if section.header.text == "entry():" and entry is None:
@@ -211,13 +232,15 @@ def model(path, name):
         else:
             raise section.header.error("expected a method or entry()")
     if entry is not None:
-        if declaration != "locals:":
-            raise entry.header.error("process models must declare locals: instead of props:")
+        if declaration not in {"locals:", "current:"}:
+            raise entry.header.error("process models must declare current: or locals: instead of props:")
         if methods:
             raise entry.header.error("methods on process models are not supported yet")
+    elif declaration == "current:":
+        raise blocks[0].header.error("current: is only valid for process models with entry()")
     elif declaration != "props:":
         raise blocks[0].header.error("shared object models must declare props: instead of locals:")
-    return Model(name, props, methods, entry, refs=refs)
+    return Model(name, props, methods, entry, refs=refs, list_like=list_like)
 
 
 def proof_expression(expr):
@@ -272,13 +295,16 @@ def render(expr, line, bindings):
         base = callee.children[0]
         if base.value in UNION_TYPES:
             union_name = base.value
-            variant = callee.value
-            variants = UNION_TYPES[union_name]
-            if variant not in variants:
-                raise line.error(f"{union_name} has no variant {variant}")
+            variant = canonical_union_variant(union_name, callee.value)
+            if variant is None:
+                raise line.error(f"{union_name} has no variant {callee.value}")
+            ctor = variant[:1].lower() + variant[1:]
+            if not union_payload_variant(variant):
+                if args:
+                    raise line.error(f"{union_name}.{variant} expects no arguments")
+                return f"(pure {union_name}.{ctor})"
             if len(args) != 1:
                 raise line.error(f"{union_name}.{variant} expects one argument")
-            ctor = variant[:1].lower() + variant[1:]
             argument = sub(args[0])
             if proof_expression(args[0]):
                 return f"({union_name}.{ctor} <$> {argument})"
@@ -297,7 +323,7 @@ class InitializerCompiler:
     """Compile expressions, hoisting Proof actions into a do block."""
 
     def __init__(self, line, bindings, binding_types, models, prefix="",
-                 action_wrapper=None, field_resolver=None):
+                 action_wrapper=None, field_resolver=None, call_resolver=None, index_resolver=None):
         self.line = line
         self.bindings = bindings
         self.binding_types = binding_types
@@ -305,6 +331,8 @@ class InitializerCompiler:
         self.prefix = prefix
         self.action_wrapper = action_wrapper or (lambda code: code)
         self.field_resolver = field_resolver
+        self.call_resolver = call_resolver
+        self.index_resolver = index_resolver
         self.steps = []
         self.next_temp = 0
 
@@ -387,20 +415,35 @@ class InitializerCompiler:
             if len(bounds) == 2:
                 return "String", f"(Strings.slice {bounds[0]} {bounds[1]} {receiver})"
             return "String", f"(Strings.sliceFrom {bounds[0]} {receiver})"
+        if kind == "index":
+            if self.index_resolver is not None:
+                resolved = self.index_resolver(expr, self)
+                if resolved is not None:
+                    return resolved
+            raise line.error("unsupported index expression")
         if kind == "call":
             callee, *args = terms
+            if self.call_resolver is not None:
+                resolved = self.call_resolver(expr, self)
+                if resolved is not None:
+                    return resolved
             if callee.kind == "field" and callee.children[0].kind == "name":
                 base = callee.children[0]
                 if base.value in UNION_TYPES:
                     union_name = base.value
-                    variant = callee.value
-                    variants = UNION_TYPES[union_name]
-                    if variant not in variants or len(args) != 1:
+                    variant = canonical_union_variant(union_name, callee.value)
+                    if variant is None:
+                        raise line.error(f"invalid {union_name} constructor call")
+                    ctor = variant[:1].lower() + variant[1:]
+                    if not union_payload_variant(variant):
+                        if args:
+                            raise line.error(f"{union_name}.{variant} expects no arguments")
+                        return union_name, f"{union_name}.{ctor}"
+                    if len(args) != 1:
                         raise line.error(f"invalid {union_name} constructor call")
                     arg_token, arg_code = self.compile(args[0])
                     if arg_token != normalize_type(variant):
                         raise line.error(f"{union_name}.{variant} expects {variant}, got {arg_token}")
-                    ctor = variant[:1].lower() + variant[1:]
                     return union_name, f"({union_name}.{ctor} {arg_code})"
             if callee.kind == "name":
                 name = callee.value
@@ -743,26 +786,31 @@ def method_block(lines, start):
     while start < len(lines) and lines[start].indent >= indent:
         line = lines[start]
         if line.indent != indent:
-            raise line.error("unexpected indentation in method")
-        if line.text == "ELSE:":
+            raise line.error("unexpected indentation in statement block")
+        if line.text in {"ELSE:", "else:"}:
             break
         start += 1
-        match = re.fullmatch(r"IF\s+(.+):", line.text)
+        upper = re.fullmatch(r"IF\s+(.+):", line.text)
+        lower = re.fullmatch(r"if\s+(.+):", line.text)
+        match = upper or lower
         if not match:
             statements.append(line)
             continue
+        keyword = "IF" if upper else "if"
+        end_keyword = "ELSE:" if upper else "else:"
         if start == len(lines) or lines[start].indent <= indent:
-            raise line.error("IF requires an indented body")
+            raise line.error(f"{keyword} requires an indented body")
         yes, start = method_block(lines, start)
         no = []
-        if start < len(lines) and lines[start].indent == indent and lines[start].text == "ELSE:":
+        if start < len(lines) and lines[start].indent == indent and lines[start].text == end_keyword:
             otherwise = lines[start]
             start += 1
             if start == len(lines) or lines[start].indent <= indent:
-                raise otherwise.error("ELSE requires an indented body")
+                raise otherwise.error(f"{end_keyword} requires an indented body")
             no, start = method_block(lines, start)
         condition = expression(line, match[1])
-        statements.append(Conditional(line, condition, yes, no))
+        cls = Conditional if upper else LowerIf
+        statements.append(cls(line, condition, yes, no))
     return statements, start
 
 
@@ -771,7 +819,7 @@ def parse_method_body(section):
         return []
     statements, end = method_block(section.body, 0)
     if end != len(section.body):
-        raise section.body[end].error("unexpected ELSE or indentation in method")
+        raise section.body[end].error("unexpected ELSE/else or indentation in method")
     return statements
 
 
@@ -781,22 +829,29 @@ def union_source(name, variants):
     body = []
     exports = []
     for index, variant in enumerate(variants):
-        if variant not in false_token:
-            raise SpecError(f"unsupported union variant type: {variant}")
         ctor = variant[:1].lower() + variant[1:]
+        exports.append(ctor)
+        if not union_payload_variant(variant):
+            body.append(f"{ctor} :: Value\n{ctor} = VSum {index} VUnit")
+            continue
         value_ctor = VALUES[variant][0]
         native = natives[variant]
         false = false_token[variant]
-        exports.append(ctor)
         body.append(f"{ctor} :: {native} -> Value\n{ctor} value = VSum {index} ({value_ctor} value)")
         accessor = f"to{variant}"
         exports.append(accessor)
         body.append(f"{accessor} :: Value -> {native}\n"
                     f"{accessor} (VSum {index} ({value_ctor} value)) = value\n"
                     f"{accessor} _ = {false}")
+        checker = f"is{variant}"
+        exports.append(checker)
+        body.append(f"{checker} :: Value -> Atomic.BoolToken\n"
+                    f"{checker} (VSum {index} _) = Atomic.boolean True\n"
+                    f"{checker} _ = Atomic.boolean False")
     header = (f"{{-# LANGUAGE OverloadedRecordDot #-}}\n\n"
               f"module {name} ({', '.join(exports)}) where\n\n"
               f"import Primitives.IntToken (IntToken, falseIntToken)\n"
+              f"import qualified Primitives.AtomicBool as Atomic\n"
               f"import qualified Primitives.StringToken as Strings\n"
               f"import Verification.Steps (Value(..))\n\n")
     return header + "\n".join(body) + "\n"
@@ -808,7 +863,7 @@ def object_source(spec, models, points, processes=(), shared=None, atomic_types=
                         () if local_only else processes,
                         shared.field_name if shared else None, atomic_types, current_locals,
                         self_path=self_path, root_model=root_model,
-                        collect_value_objects=collect_value_objects)
+                        collect_value_objects=collect_value_objects, lower_if=LowerIf)
     code = "" if local_only else compiler.build()
     receiver_type_name = f"{root_model.name}.{root_model.name}" if root_model is not None else spec.name
     program_ref = f"{root_model.name}.program" if root_model is not None else "program"
@@ -880,7 +935,7 @@ def object_source(spec, models, points, processes=(), shared=None, atomic_types=
     return (f"{{-# LANGUAGE OverloadedRecordDot #-}}\n\nmodule {spec.name} ({exports}) where\n\n{IMPORTS}\n"
             + import_lines
             + control_import
-            + "import Verification.Paths (Paths)\nimport Verification.Steps\n\n"
+            + "import Verification.Paths (Paths, guardAssertion)\nimport Verification.Steps\n\n"
             + f"{record(spec.name, members)}\n\nnew{spec.name} :: Proof {spec.name}\nnew{spec.name} = do\n"
             + f"    identity <- newID\n{initializers}    pure {spec.name} {{{fields_text}}}\n\n"
             + with_constructor
@@ -1031,6 +1086,8 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
     ref_imports = set()
     version = 0
     temp_counter = 0
+    assertion_counter = 0
+    write_counter = 0
     bindings = {"global": "global0"}
     local_types = {}
     local_versions = {}
@@ -1038,6 +1095,7 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
     assertions = []
     local_processes = {}
     started = set()
+    guard_stack = []
     paths_by_model = model_paths(models, shared_model.name)
     ref_paths = {}
     path_prefix = () if implicit_global else (shared.field_name,)
@@ -1049,6 +1107,138 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
 
     def append_steps(steps):
         body.extend(f"    {step}" for step in steps)
+
+    def main_pack(token, code):
+        if token in UNION_TYPES or token in VALUE_OBJECTS:
+            return code
+        return f"(VM.{VALUES[token][0]} {code})"
+
+    def add_assertion(predicate_code, line):
+        nonlocal assertion_counter
+        assertion_counter += 1
+        expression_code = predicate_code
+        for guard in reversed(guard_stack):
+            expression_code = f"(guardAssertion {guard} {expression_code})"
+        name = f"assertion{line.number}_{assertion_counter}"
+        body.append(f"    let {name} = {expression_code}")
+        assertions.append(name)
+        return name
+
+    def process_spec(name):
+        return local_processes.get(name) or processes.get(name)
+
+    def split_fields(expr):
+        fields = []
+        current = expr
+        while current.kind == "field":
+            fields.append(current.value)
+            current = current.children[0]
+        fields.reverse()
+        return current, fields
+
+    def is_shared_object_model(name):
+        model = models.get(name)
+        return (model is not None and model.entry is None and model.alias_size is None
+                and model.variants is None)
+
+    def resolve_entity(expr, line):
+        root, fields = split_fields(expr)
+        if root == Expr("name", "global"):
+            if not fields:
+                raise line.error("expected a field on global")
+            if implicit_global:
+                model = shared_model
+                parts = fields
+            else:
+                if fields[0] != shared.field_name:
+                    raise line.error(f"expected a field on global.{shared.field_name}")
+                model = shared_model
+                parts = fields[1:]
+            code = bindings["global"] + "".join(f".{part}" for part in fields)
+            segments = []
+            final_prop = None
+            final_token = None
+            final_model = None
+            if parts == ["id"]:
+                return {"kind": "global", "code": f"({bindings['global']}).id", "fields": fields,
+                        "segments": segments, "token": "ID", "prop": None, "model": None}
+            for index, part in enumerate(parts):
+                if model is None:
+                    raise line.error(f"unknown property: {'.'.join(fields)}")
+                prop = next((prop for prop in model.props if prop.name == part), None)
+                if prop is None:
+                    raise line.error(f"unknown property: {'.'.join(fields)}")
+                segments.append((model.name, part))
+                final_prop = prop
+                final_token = normalize_type(prop.type_name)
+                child = models.get(prop.type_name)
+                child_model = (child is not None and child.entry is None
+                               and child.alias_size is None and child.variants is None)
+                if prop.is_array:
+                    model = None
+                elif child_model:
+                    model = child
+                    called_types.add(child.name)
+                else:
+                    model = None
+                if index == len(parts) - 1:
+                    final_model = model if (not prop.is_array and child_model) else None
+                elif prop.is_array or model is None:
+                    raise line.error(f"unsupported nested property in main(): {'.'.join(fields)}")
+            return {"kind": "global", "code": code, "fields": fields, "segments": segments,
+                    "token": final_token, "prop": final_prop, "model": final_model}
+        if root.kind == "name" and root.value in process_locals:
+            proc_name = root.value
+            spec = process_spec(proc_name)
+            if spec is None:
+                raise line.error(f"unknown process: {proc_name}")
+            if not fields:
+                raise line.error(f"expected a field on process {proc_name}")
+            if fields == ["id"]:
+                return {"kind": "process", "proc_name": proc_name, "code": f"({bindings[proc_name]}).id",
+                        "fields": fields, "segments": [], "token": "ID", "prop": None, "model": None,
+                        "root_model": spec}
+            base = f"({bindings[proc_name]}).locals"
+            code = base + "".join(f".{part}" for part in fields)
+            segments = []
+            current_model = None
+            final_prop = None
+            final_token = None
+            for index, part in enumerate(fields):
+                if index == 0:
+                    prop = next((item for item in spec.props if item.name == part), None)
+                    if prop is None:
+                        raise line.error(f"unknown process local: {part}")
+                    struct = spec.name
+                    current_model = None
+                else:
+                    if current_model is None:
+                        raise line.error(f"unknown property: {proc_name}.{'.'.join(fields)}")
+                    prop = next((item for item in current_model.props if item.name == part), None)
+                    if prop is None:
+                        raise line.error(f"unknown property: {proc_name}.{'.'.join(fields)}")
+                    struct = current_model.name
+                final_prop = prop
+                final_token = normalize_type(prop.type_name)
+                segments.append((struct, part))
+                child = models.get(prop.type_name)
+                child_model = (child is not None and child.entry is None
+                               and child.alias_size is None and child.variants is None)
+                if prop.is_array:
+                    current_model = None
+                elif child_model:
+                    current_model = child
+                    called_types.add(child.name)
+                else:
+                    current_model = None
+                if index < len(fields) - 1 and (prop.is_array or current_model is None):
+                    raise line.error(f"unsupported nested property in main(): {proc_name}.{'.'.join(fields)}")
+            final_model = current_model if (not final_prop.is_array and current_model is not None
+                                            and is_shared_object_model(final_prop.type_name)) else None
+            return {"kind": "process", "proc_name": proc_name, "code": code,
+                    "fields": fields, "segments": segments, "token": final_token,
+                    "prop": final_prop, "model": final_model, "root_model": spec}
+        return None
 
     def resolve_main_field(expr, compiler):
         field = expr.value
@@ -1211,9 +1401,67 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
         compiler = InitializerCompiler(
             line, bindings, local_types, models, prefix=prefix,
             action_wrapper=lambda code: f"onPath ({code})",
-            field_resolver=resolve_main_field)
+            field_resolver=resolve_main_field,
+            call_resolver=lambda call_expr, comp: resolve_main_call(call_expr, comp, line),
+            index_resolver=lambda index_expr, comp: resolve_main_index(index_expr, comp, line))
         token, code = compiler.compile(expr)
         return token, code, compiler.steps
+
+    def resolve_main_call(expr, compiler, line):
+        callee, *args = expr.children
+        if callee.kind != "field":
+            return None
+        receiver_expr = callee.children[0]
+        method_name = callee.value
+        if receiver_expr.kind == "name" and receiver_expr.value in UNION_TYPES:
+            return None
+        if method_name == "len" and not args:
+            try:
+                info = resolve_entity(receiver_expr, line)
+            except SpecError:
+                info = None
+            if info is not None and info["model"] is not None and info["model"].list_like is not None:
+                model = info["model"]
+                prop = next((item for item in model.props if item.name == model.list_like), None)
+                if prop is None or not isinstance(prop.array_count, int):
+                    raise compiler.line.error(f"invalid list-like property on {model.name}")
+                return "Int", f"({prop.array_count} :: IntToken)"
+        try:
+            token, code = compiler.compile(receiver_expr)
+        except SpecError:
+            token, code = None, None
+        if token in UNION_TYPES:
+            if args:
+                raise compiler.line.error(f"union method {method_name} expects no arguments")
+            if not method_name.startswith("to"):
+                raise compiler.line.error(f"unknown union method: {method_name}")
+            variant = canonical_union_variant(token, method_name[2:])
+            if variant is None or not union_payload_variant(variant):
+                raise compiler.line.error(f"{token} has no checked accessor {method_name}")
+            called_types.add(token)
+            predicate = f"(Atomic.asPredicate ({token}.is{variant} {code}))"
+            add_assertion(predicate, line)
+            return normalize_type(variant), f"({token}.to{variant} {code})"
+        return None
+
+    def resolve_main_index(expr, compiler, line):
+        base_expr = expr.children[0]
+        index_expr = expr.children[1]
+        info = resolve_entity(base_expr, line)
+        if info is None or info["model"] is None or info["model"].list_like is None:
+            raise compiler.line.error("indexing requires a list-like object")
+        model = info["model"]
+        prop = next((item for item in model.props if item.name == model.list_like), None)
+        if prop is None:
+            raise compiler.line.error(f"invalid list-like property on {model.name}")
+        element_token = array_element_token(prop, models)
+        if element_token is None:
+            raise compiler.line.error("list-like element type is not supported")
+        index_token, index_code = compiler.compile(index_expr)
+        if index_token != "Int" and index_token not in REF_TYPES:
+            raise compiler.line.error(f"index expects Int, got {index_token}")
+        list_code = f"{info['code']}.{prop.name}"
+        return element_token, f"(Collections.selectAt {index_code} {list_code})"
 
     def field_path(expr, line):
         if expr.kind != "field":
@@ -1299,117 +1547,270 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
         called_types.add(receiver_model.name)
         return method.result
 
-    lines = iter(section.flat_body())
-    for line in lines:
-        text = line.text
-        if text.startswith("let "):
-            tuple_match = re.fullmatch(r"let\s+\((.+)\)\s*=\s*(.+)", text)
-            if tuple_match:
-                names_text, source = tuple_match.groups()
-                subnames = [part.strip() for part in names_text.split(",")]
-                if len(subnames) < 2 or not all(re.fullmatch(r"[a-z][A-Za-z0-9_]*", part) for part in subnames):
-                    raise line.error("invalid tuple destructuring")
-                if any(part in local_processes for part in subnames):
-                    raise line.error("cannot rebind a process")
-                expr = expression(line, source)
-                if not (expr.kind == "call" and expr.children[0].kind == "field"):
-                    raise line.error("tuple destructuring requires a method call")
-                local_versions["_tuple"] = local_versions.get("_tuple", 0) + 1
-                tuple_var = f"value{local_versions['_tuple']}_tuple"
-                result_type = emit_call(line, expr, tuple_var)
-                if not isinstance(result_type, tuple) or len(result_type) != len(subnames):
-                    raise line.error(f"expected {len(subnames)} return values, got {result_type}")
-                subvars = []
-                for part, token in zip(subnames, result_type):
-                    local_versions[part] = local_versions.get(part, 0) + 1
-                    generated_sub = f"value{local_versions[part]}_{part}"
-                    subvars.append(generated_sub)
-                    bindings[part] = generated_sub
-                    local_types[part] = token
-                body.append(f"    let ({', '.join(subvars)}) = {tuple_var}")
+    def is_global_rooted(expr):
+        if expr.kind == "call":
+            if not expr.children or expr.children[0].kind != "field":
+                return False
+            expr = expr.children[0].children[0]
+        root, _ = split_fields(expr)
+        return root == Expr("name", "global")
+
+    def assign_process_path(info, new_code, line):
+        nonlocal write_counter
+        proc_name = info["proc_name"]
+        if proc_name in started:
+            line.error(f"process local state is read-only after START: {proc_name}")
+            raise line.error(f"process local state is read-only after START: {proc_name}")
+        spec = info["root_model"]
+        fields = info["fields"]
+        segments = info["segments"]
+        if not segments:
+            raise line.error("expected a writable process local field")
+        if info["prop"].is_array or info["model"] is not None:
+            raise line.error("main() can only assign scalar or union process local fields")
+        orig = bindings[proc_name]
+        locals_code = f"({orig}).locals"
+        updated_locals = new_code
+        for index in range(len(segments) - 1, -1, -1):
+            struct_name, field_name = segments[index]
+            parent_access = locals_code + "".join(f".{seg[1]}" for seg in segments[:index])
+            updated_locals = f"(({parent_access}) {{ {struct_name}.{field_name} = {updated_locals} }})"
+        first_prop = next((p for p in spec.props if p.name == fields[0]), None)
+        if first_prop is None:
+            raise line.error(f"unknown process local: {fields[0]}")
+        if len(fields) == 1:
+            key = f"current.{fields[0]}"
+        else:
+            child = models.get(first_prop.type_name)
+            if child is None:
+                raise line.error(f"unknown process local model: {first_prop.type_name}")
+            leaves = local_model_leaves(child, models)
+            wanted = tuple(fields[1:])
+            matches = [leaf for leaf, _ in leaves if leaf == wanted]
+            if len(matches) != 1:
+                raise line.error(f"unsupported process local path: {'.'.join(fields)}")
+            key = "current." + ".".join((fields[0], *wanted))
+        for struct_name, _ in segments[1:]:
+            if struct_name != spec.name:
+                called_types.add(struct_name)
+        write_counter += 1
+        local_versions[proc_name] = local_versions.get(proc_name, 0) + 1
+        updated_var = f"value{local_versions[proc_name]}_{proc_name}"
+        packed = main_pack(info["token"], new_code)
+        body.append(f"    let {updated_var} = ({orig}) {{ {spec.name}.locals = {updated_locals}, "
+                    f"{spec.name}.machine = VM.setInitialLocal {json.dumps(key)} {packed} (({orig}).machine) }}")
+        bindings[proc_name] = updated_var
+
+    def set_union_field(line, base_expr, method_name, arg_expr):
+        info = resolve_entity(base_expr, line)
+        if info is None or info["kind"] != "process":
+            raise line.error("union setter requires a process local field in main()")
+        if info["token"] not in UNION_TYPES:
+            raise line.error(f"expected union field for {method_name}")
+        union_name = info["token"]
+        if not method_name.startswith("set"):
+            raise line.error(f"unknown union method: {method_name}")
+        variant = canonical_union_variant(union_name, method_name[3:])
+        if variant is None or not union_payload_variant(variant):
+            raise line.error(f"{union_name} has no setter {method_name}")
+        arg_token, arg_code, steps = compile_expression(arg_expr, line)
+        append_steps(steps)
+        expected = normalize_type(variant)
+        if arg_token != expected:
+            raise line.error(f"{method_name} expects {expected}, got {arg_token}")
+        called_types.add(union_name)
+        index = UNION_TYPES[union_name].index(variant)
+        union_code = f"(VM.VSum {index} {main_pack(arg_token, arg_code)})"
+        assign_process_path(info, union_code, line)
+
+    def compile_statements(statements, readonly=False):
+        nonlocal version, temp_counter
+        index = 0
+        while index < len(statements):
+            statement = statements[index]
+            index += 1
+            if isinstance(statement, Conditional):
+                raise statement.line.error("uppercase IF is not allowed in main()")
+            if isinstance(statement, LowerIf):
+                line = statement.line
+                token, code, steps = compile_expression(statement.condition, line)
+                if token != "Bool":
+                    raise line.error("lowercase if requires a Bool condition")
+                if steps:
+                    raise line.error("lowercase if condition must use static snapshot values")
+                predicate = f"(Atomic.asPredicate {code})"
+                saved_bindings = bindings.copy()
+                saved_types = local_types.copy()
+                guard_stack.append(predicate)
+                compile_statements(statement.yes, readonly=True)
+                guard_stack.pop()
+                bindings.clear(); bindings.update(saved_bindings)
+                local_types.clear(); local_types.update(saved_types)
+                if statement.no:
+                    saved_bindings = bindings.copy()
+                    saved_types = local_types.copy()
+                    guard_stack.append(f"(negatePredicate {predicate})")
+                    compile_statements(statement.no, readonly=True)
+                    guard_stack.pop()
+                    bindings.clear(); bindings.update(saved_bindings)
+                    local_types.clear(); local_types.update(saved_types)
                 continue
-            match = re.fullmatch(r"let\s+([a-z][A-Za-z0-9_]*)\s*=\s*(.+)", text)
-            if not match or match[1] == "global":
-                raise line.error("expected a local binding with let")
-            name, source = match.groups()
-            expr = expression(line, source)
-            if name in local_processes:
-                raise line.error(f"cannot rebind a process: {name}")
-            local_versions[name] = local_versions.get(name, 0) + 1
-            generated = f"value{local_versions[name]}_{name}"
-            constructor = re.fullmatch(r"new([A-Z][A-Za-z0-9_]*)\s*\(\s*\)", source)
-            process = models.get(constructor[1]) if constructor else None
-            if process is not None and process.entry is not None:
-                if not local:
-                    raise line.error("local processes require a shared-only globals section")
-                local_processes[name] = process
-                process_locals[name] = process_local_types(process)
-                body.append(f"    {generated} <- onPath {process.name}.new{process.name}")
-            elif expr.kind == "name" and expr.value in local_processes:
-                raise line.error("use the original process name instead of a process alias")
-            elif expr.kind == "call" and expr.children[0].kind == "field":
-                token = emit_call(line, expr, generated)
-                local_types[name] = token
-            else:
-                token, value, steps = compile_expression(expr, line)
-                append_steps(steps)
-                body.append(f"    let {generated} = {value}")
-                local_types[name] = token
-            bindings[name] = generated
-        elif text.startswith("START "):
-            available = {name: name for name in local_processes} if local else slots
-            targets = scheduled_targets(line, "START", available, local)
-            join = next(lines, None)
-            if join is None or not join.text.startswith("JOIN "):
-                raise line.error("START must be followed immediately by JOIN")
-            if set(targets) != set(scheduled_targets(join, "JOIN", available, local)):
-                raise join.error("START and JOIN must target the same processes")
-            current = bindings["global"]
-            version += 1
-            updated_global = f"_global{version}" if local else f"global{version}"
-            bindings["global"] = updated_global
-            if local:
-                if started.intersection(targets):
-                    raise line.error("a process may only be started once")
-                started.update(targets)
-                members = ", ".join(f"({json.dumps(name)}, ScheduledProc {value}.id {value}.steps {value}.machine)"
-                                    for name in local_processes for value in [bindings[name]])
-                labels = ", ".join(map(json.dumps, targets))
-                scheduled = f"scheduled{version}"
-                body.append(f"    {scheduled} <- scheduleWithLimit maxSteps [{labels}] (ScheduleState {current} [{members}])")
-                body.append(f"    let {updated_global} = {scheduled}.sharedGlobal")
-                for name in targets:
-                    local_versions[name] += 1
-                    generated = f"_value{local_versions[name]}_{name}"
-                    body.append(f"    let {generated} = {local_processes[name].name}.completeProc {bindings[name]} "
-                                f"(getProc {json.dumps(name)} {scheduled}).machine")
-                    bindings[name] = generated
-            else:
-                body.append(f"    {updated_global} <- scheduleWithLimit maxSteps [{', '.join(targets)}] {current}")
-        elif match := re.match(r"(ensures(?:_when)?)\(", text):
-            name = match[1]
-            call = expression(line)
-            arity = 2 if name == "ensures_when" else 1
-            if call.kind != "call" or call.children[0] != Expr("name", name) or len(call.children) != arity + 1:
-                raise line.error(f"expected {name}({'condition, ' if arity == 2 else ''}assertion)")
-            predicates = []
-            for arg in call.children[1:]:
-                token, code, steps = compile_expression(arg, line)
+            line = statement
+            text = line.text
+            if readonly:
+                if not (text.startswith("let ") or (text.startswith("assert(") and text.endswith(")"))):
+                    raise line.error(
+                        "lowercase if body is read-only: only let, assert, and nested lowercase if are allowed")
+            if text.startswith("let "):
+                tuple_match = re.fullmatch(r"let\s+\((.+)\)\s*=\s*(.+)", text)
+                if tuple_match:
+                    if readonly:
+                        raise line.error("lowercase if body is read-only")
+                    names_text, source = tuple_match.groups()
+                    subnames = [part.strip() for part in names_text.split(",")]
+                    if len(subnames) < 2 or not all(re.fullmatch(r"[a-z][A-Za-z0-9_]*", part) for part in subnames):
+                        raise line.error("invalid tuple destructuring")
+                    if any(part in local_processes for part in subnames):
+                        raise line.error("cannot rebind a process")
+                    expr = expression(line, source)
+                    if not (expr.kind == "call" and expr.children[0].kind == "field"):
+                        raise line.error("tuple destructuring requires a method call")
+                    local_versions["_tuple"] = local_versions.get("_tuple", 0) + 1
+                    tuple_var = f"value{local_versions['_tuple']}_tuple"
+                    result_type = emit_call(line, expr, tuple_var)
+                    if not isinstance(result_type, tuple) or len(result_type) != len(subnames):
+                        raise line.error(f"expected {len(subnames)} return values, got {result_type}")
+                    subvars = []
+                    for part, token in zip(subnames, result_type):
+                        local_versions[part] = local_versions.get(part, 0) + 1
+                        generated_sub = f"value{local_versions[part]}_{part}"
+                        subvars.append(generated_sub)
+                        bindings[part] = generated_sub
+                        local_types[part] = token
+                    body.append(f"    let ({', '.join(subvars)}) = {tuple_var}")
+                    continue
+                match = re.fullmatch(r"let\s+([a-z][A-Za-z0-9_]*)\s*=\s*(.+)", text)
+                if not match or match[1] == "global":
+                    raise line.error("expected a local binding with let")
+                name, source = match.groups()
+                expr = expression(line, source)
+                if name in local_processes:
+                    raise line.error(f"cannot rebind a process: {name}")
+                local_versions[name] = local_versions.get(name, 0) + 1
+                generated = f"value{local_versions[name]}_{name}"
+                constructor = re.fullmatch(r"new([A-Z][A-Za-z0-9_]*)\s*\(\s*\)", source)
+                process = models.get(constructor[1]) if constructor else None
+                if process is not None and process.entry is not None:
+                    if readonly:
+                        raise line.error("lowercase if body is read-only")
+                    if not local:
+                        raise line.error("local processes require a shared-only globals section")
+                    local_processes[name] = process
+                    process_locals[name] = process_local_types(process)
+                    body.append(f"    {generated} <- onPath {process.name}.new{process.name}")
+                elif expr.kind == "name" and expr.value in local_processes:
+                    raise line.error("use the original process name instead of a process alias")
+                elif expr.kind == "call" and expr.children[0].kind == "field" and is_global_rooted(expr):
+                    if readonly:
+                        raise line.error("lowercase if body is read-only")
+                    token = emit_call(line, expr, generated)
+                    local_types[name] = token
+                else:
+                    token, value, steps = compile_expression(expr, line)
+                    if readonly and steps:
+                        raise line.error("lowercase if body must use static snapshot values")
+                    append_steps(steps)
+                    body.append(f"    let {generated} = {value}")
+                    local_types[name] = token
+                bindings[name] = generated
+                continue
+            if text.startswith("START "):
+                if readonly:
+                    raise line.error("lowercase if body is read-only")
+                available = {name: name for name in local_processes} if local else slots
+                targets = scheduled_targets(line, "START", available, local)
+                join = statements[index] if index < len(statements) else None
+                if join is None or isinstance(join, (Conditional, LowerIf)) or not join.text.startswith("JOIN "):
+                    raise line.error("START must be followed immediately by JOIN")
+                index += 1
+                if set(targets) != set(scheduled_targets(join, "JOIN", available, local)):
+                    raise join.error("START and JOIN must target the same processes")
+                current = bindings["global"]
+                version += 1
+                updated_global = f"_global{version}" if local else f"global{version}"
+                bindings["global"] = updated_global
+                if local:
+                    if started.intersection(targets):
+                        raise line.error("a process may only be started once")
+                    started.update(targets)
+                    members = ", ".join(f"({json.dumps(name)}, ScheduledProc {value}.id {value}.steps {value}.machine)"
+                                        for name in local_processes for value in [bindings[name]])
+                    labels = ", ".join(map(json.dumps, targets))
+                    scheduled = f"scheduled{version}"
+                    body.append(f"    {scheduled} <- scheduleWithLimit maxSteps [{labels}] (ScheduleState {current} [{members}])")
+                    body.append(f"    let {updated_global} = {scheduled}.sharedGlobal")
+                    for name in targets:
+                        local_versions[name] = local_versions.get(name, 0) + 1
+                        generated = f"_value{local_versions[name]}_{name}"
+                        body.append(f"    let {generated} = {local_processes[name].name}.completeProc {bindings[name]} "
+                                    f"(getProc {json.dumps(name)} {scheduled}).machine")
+                        bindings[name] = generated
+                else:
+                    body.append(f"    {updated_global} <- scheduleWithLimit maxSteps [{', '.join(targets)}] {current}")
+                continue
+            if match := re.fullmatch(r"assert\((.*)\)", text):
+                call = expression(line)
+                if call.kind != "call" or call.children[0] != Expr("name", "assert") or len(call.children) != 2:
+                    raise line.error("expected assert(condition)")
+                token, code, steps = compile_expression(call.children[1], line)
                 append_steps(steps)
                 if token != "Bool":
-                    raise line.error(f"{name} expects a Bool expression, got {token}")
-                predicates.append(f"(Atomic.asPredicate {code})")
-            result = f"guardAssertion {' '.join(predicates)}" if arity == 2 else predicates[0]
-            assertion = f"assertion{line.number}"
-            body.append(f"    let {assertion} = {result}")
-            assertions.append(assertion)
-        elif re.match(r"global\s*\.", text):
-            emit_call(line, expression(line))
-        else:
+                    raise line.error(f"assert expects a Bool expression, got {token}")
+                add_assertion(f"(Atomic.asPredicate {code})", line)
+                continue
+            if readonly:
+                raise line.error(
+                    "lowercase if body is read-only: only let, assert, and nested lowercase if are allowed")
+            assign_match = re.fullmatch(
+                r"((?:[a-z][A-Za-z0-9_]*)(?:\.[a-z][A-Za-z0-9_]*)+)\s*=(?!=)\s*(.+)", text)
+            if assign_match:
+                lhs_text, rhs_text = assign_match.groups()
+                lhs_expr = expression(line, lhs_text)
+                info = resolve_entity(lhs_expr, line)
+                if info is None or info["kind"] != "process":
+                    raise line.error("main() assignment supports only process local fields")
+                rhs_token, rhs_code, steps = compile_expression(expression(line, rhs_text), line)
+                append_steps(steps)
+                expected = info["token"]
+                if rhs_token == "_NullRef" and expected in REF_TYPES:
+                    rhs_code = "(-1)"
+                    rhs_token = expected
+                if info["model"] is not None or expected not in VALUES:
+                    raise line.error("main() can only assign scalar or union process local fields")
+                if rhs_token != expected:
+                    raise line.error(f"expected {expected} for {lhs_text}, got {rhs_token}")
+                assign_process_path(info, rhs_code, line)
+                continue
+            expr = expression(line)
+            if (expr.kind == "call" and expr.children[0].kind == "field"
+                    and expr.children[0].value in {"setInt", "setString"}):
+                callee = expr.children[0]
+                args = expr.children[1:]
+                if len(args) != 1:
+                    raise line.error(f"{callee.value} expects one argument")
+                set_union_field(line, callee.children[0], callee.value, args[0])
+                continue
+            if is_global_rooted(expr):
+                emit_call(line, expr)
+                continue
             raise line.error("unsupported statement in main()")
+
+    statements, end = method_block(section.body, 0) if section.body else ([], 0)
+    if end != len(section.body):
+        raise section.body[end].error("unexpected ELSE/else or indentation in main()")
+    compile_statements(statements)
     body.append(f"    pure [{', '.join(assertions)}]")
     return "\n".join(body), called_types, local_processes, ref_imports
-
 
 def verification_sections(path):
     blocks = sections(path)
@@ -1417,7 +1818,7 @@ def verification_sections(path):
     if blocks and blocks[0].header.text == "atomic:":
         atomic = blocks[0].flat_body()
         blocks = blocks[1:]
-    if not blocks or blocks[0].header.text != "globals:":
+    if not blocks or blocks[0].header.text not in {"globals:", "global:"}:
         raise SpecError(f"{path}: expected optional atomic section, globals, then main() or scenario")
     globals_ = fields(blocks[0])
     blocks = blocks[1:]
@@ -1833,7 +2234,7 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
     scene_paths = {section.header.path for _, section in scenarios}
     local_types = {
         match[1]
-        for _, section in scenarios for line in section.flat_body()
+        for _, section in scenarios for line in section.body
         if (match := re.fullmatch(r"let\s+[a-z][A-Za-z0-9_]*\s*=\s*new([A-Z][A-Za-z0-9_]*)\s*\(\s*\)", line.text))
         and f"new{match[1]}" not in CONSTRUCTORS
     }

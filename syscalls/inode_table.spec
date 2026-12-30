@@ -22,4 +22,4 @@ iget(inum: Int) -> InodeRef:
         ref.valid = False
         self.lock.release()
         RETURN ref
-    ensures(False)
+    assert(False)

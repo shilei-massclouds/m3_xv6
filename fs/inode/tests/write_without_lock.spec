@@ -14,4 +14,4 @@ globals:
 main():
     START global.proc0, global.proc1
     JOIN global.proc0, global.proc1
-    ensures(True)
+    assert(True)

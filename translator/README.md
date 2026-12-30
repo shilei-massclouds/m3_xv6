@@ -46,7 +46,7 @@ main():
     let proc1 = newProcWriter()
     START proc0, proc1
     JOIN proc0, proc1
-    ensures(...)
+    assert(...)
 ```
 
 Local processes are not fields of Global. START/JOIN selects the local process
@@ -65,16 +65,16 @@ legacy `globals:` and `main():` form with global process fields remains
 supported for existing infrastructure fixtures.
 
 Models with `entry()` are processes and declare their private fields under
-`locals:`; process entry code and shared object methods access the current
-process's private fields as `current.field`. Models without `entry()` are
-shared objects and declare their fields under `props:`; their methods access
-the receiver as `self.field`. Shared object methods, process entries and
-`main()` can access the shared root object through `global.<root>`, for example
-`global.inode` or `global.file`. `main()` reads a process's private fields
-through the process handle, for example `proc.ret`. All process types in a
-verification must declare exactly the same `locals:` fields, types, order and
-initializers; shared methods can therefore type-check `current.field` without
-knowing which process type called them.
+`current:` (or the older `locals:` spelling); process entry code and shared
+object methods access the current process's private fields as `current.field`.
+Models without `entry()` are shared objects and declare their fields under
+`props:`; their methods access the receiver as `self.field`. Shared object
+methods, process entries and `main()` can access the shared root object
+through `global.<root>`, for example `global.inode` or `global.file`. `main()`
+reads a process's private fields through the process handle, for example
+`proc.ret`. All process types in a verification must declare exactly the same
+private fields, types, order and initializers; shared methods can therefore
+type-check `current.field` without knowing which process type called them.
 
 ## Instructions and execution position
 
@@ -114,11 +114,30 @@ calls and returns execute normally but do not introduce scheduling choices.
 Symbolic `IF` conditions explore both feasible arms. A statically false arm is
 omitted, which avoids expanding impossible spin retries.
 
-`ensures(predicate)` in a method checks the local values at that instruction.
-Read any shared fields into locals first. The check is not a scheduling point:
-execution continues where the assertion holds, while a feasible failure stops
-that path immediately and records the source location for replay. An `ensures`
-in `main()` still checks the entry spec's postcondition.
+`assert(predicate)` in a method or process entry checks the local values at
+that instruction. Read any shared fields into locals first. The check is not a
+scheduling point: execution continues where the assertion holds, while a
+feasible failure stops that path immediately and records the source location
+for replay. An `assert` in `main()` checks the entry spec's postcondition.
+
+Lowercase `if condition:` uses static or snapshot values only and does not
+split verification paths; `if condition: assert(P)` is equivalent to the
+guarded assertion `condition => P`, so a false condition leaves the branch
+untaken. Lowercase `if` bodies are read-only: only local `let`, `assert`, and
+nested lowercase `if` are allowed. `else:` is supported. Uppercase `IF` in
+methods/entries remains the symbolic state-splitting instruction and is not
+allowed in `main()`.
+
+`union Name = Variant | ...` supports `Int`, `String`, and nullary tag
+variants. For example, `union Reg = EmptyReg | Int | String` provides
+`Reg.emptyReg()`, `Reg.Int(value)`/`Reg.String(value)`, and checked accessors
+`toInt()`/`toString()`. Accessing the wrong variant or the empty state fails
+the current path with an assertion at the source location. Setters such as
+`reg.setInt(x)` and `reg.setString(x)` write back to a field or local variable.
+
+A shared object model can declare `list-like:` naming one of its list
+properties. The model then supports `.len()` and `[index]` as a list view of
+that property, in methods and on process-local handles in `main()`.
 
 ## Atomic operation registry
 
@@ -292,11 +311,11 @@ Globals support one shared root object and one process type, with any number
 of instances. A single shared object keeps the direct root-object form.
 Multiple shared fields (including object lists such as `root_dirents: [Dentry]`)
 are collected into an implicit Haskell `Global` record with one field per
-`globals:` entry; methods and `main()` address them directly as
+`globals:`/`global:` entry; methods and `main()` address them directly as
 `global.file_table`, `global.inode_table`, and so on. An optional `refs:`
-section after `globals:` declares references into an implicit global list, for
-example `DentryRef: ListItemRef<Dentry, self.root_dirents, Int>`. START must
-immediately precede JOIN with the same targets.
+section after `globals:`/`global:` declares references into an implicit global
+list, for example `DentryRef: ListItemRef<Dentry, self.root_dirents, Int>`.
+START must immediately precede JOIN with the same targets.
 Properties can contain nonrecursive composite objects at fixed receiver paths;
 object-valued parameters/returns, arbitrary object aliases, and locally
 constructed composite objects are not supported. Process locals remain
@@ -314,7 +333,7 @@ Both forms call a method on the shared root object sequentially outside the
 scheduled region and carry the updated object into subsequent statements.
 Method calls cannot be nested in other expressions. Constructor calls such as
 `newInt()`, `newString()`, or `newModel(...)` may be written directly as method
-arguments, `let` initializers, and inside `ensures` expressions; their symbolic
+arguments, `let` initializers, and inside `assert` expressions; their symbolic
 allocations are lifted ahead of the enclosing statement.
 
 `main()` can also read scalar fields directly: a reference's scalar field such
@@ -324,6 +343,12 @@ objects (including `String.len`). Process handles expose completed private
 fields and `id`. List fields, object-valued fields, and invalid or null
 references cannot be read directly this way and must go through methods.
 
-In `main()`, `ensures_when(condition, assertion)` checks the assertion only
-when the symbolic condition holds. A false condition skips only this assertion,
-without introducing a scheduling choice or discarding the path.
+In `main()`, lowercase `if condition:` with `assert(...)` checks each assertion
+under the symbolic guard `condition`; a false condition leaves the branch
+untaken without splitting the path. `if`/`else` branches are read-only.
+`main()` supports generic process-local paths: before `START`, scalar and union
+fields can be assigned or updated through setters, updating both the process
+record and its initial machine frame; after `JOIN`, process-local fields,
+list-like objects, and union accessors can be read but not modified. List-like
+objects support `.len()` and `[index]`; direct field writes and arbitrary
+process-local model method calls are not supported in `main()`.

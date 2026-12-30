@@ -4,4 +4,4 @@ main():
     START worker
     JOIN worker
     let result = worker.result
-    ensures(result == 6 + flag)
+    assert(result == 6 + flag)

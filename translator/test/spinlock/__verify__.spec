@@ -7,4 +7,4 @@ globals:
 main():
     START global.worker0, global.worker1
     JOIN global.worker0, global.worker1
-    ensures(global.counter.value == 2)
+    assert(global.counter.value == 2)

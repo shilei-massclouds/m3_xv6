@@ -11,6 +11,8 @@ main():
     START global.worker0, global.worker1
     JOIN global.worker0, global.worker1
     let new_contents = global.mailbox.snapshot()
-    ensures(written == payload0.len && old_contents == payload0)
-    ensures_when(True, new_contents[0:] == old_contents ++ payload0 ++ payload1)
-    ensures_when(False, payload0.len < 0)
+    assert(written == payload0.len && old_contents == payload0)
+    if True:
+        assert(new_contents[0:] == old_contents ++ payload0 ++ payload1)
+    if False:
+        assert(payload0.len < 0)

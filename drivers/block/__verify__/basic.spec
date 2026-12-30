@@ -2,4 +2,5 @@ main():
     let index = newInt()
     let (ret, sector) = global.disk.read(index)
 
-    ensures_when(ret == 0, sector.len == 512)
+    if ret == 0:
+        assert(sector.len == 512)

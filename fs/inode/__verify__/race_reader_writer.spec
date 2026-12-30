@@ -21,12 +21,11 @@ main():
     let new_content = global.inode.read(0, new_size)
     global.inode.lock.release()
 
-    ensures_when(writer_ret <= 0, new_content == old_content)
-    ensures_when(
-        writer_ret > 0,
-        new_content[writer_offset:(writer_offset + writer_msg.len)] == writer_msg
-    )
-    ensures(
+    if writer_ret <= 0:
+        assert(new_content == old_content)
+    if writer_ret > 0:
+        assert(new_content[writer_offset:(writer_offset + writer_msg.len)] == writer_msg)
+    assert(
         reader_content == old_content[reader_offset:(reader_offset + reader_size)] ||
         reader_content == new_content[reader_offset:(reader_offset + reader_size)]
     )

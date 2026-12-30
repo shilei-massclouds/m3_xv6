@@ -18,7 +18,7 @@ main():
     let new_size = global.file.size()
     let new_content = global.file.read(new_size)
 
-    ensures(
+    assert(
         new_offset == old_offset + msg0.len + msg1.len &&
         new_content[new_offset:] == old_content[new_offset:] &&
         (
@@ -27,13 +27,9 @@ main():
         )
     )
 
-    ensures_when(
-        msg0.len > 0 || msg1.len > 0,
-        new_content[0:old_offset] ==
-            old_content[0:old_offset] ++ repeatByte(0, old_offset - old_content.len)
-    )
+    if msg0.len > 0 || msg1.len > 0:
+        assert(new_content[0:old_offset] ==
+            old_content[0:old_offset] ++ repeatByte(0, old_offset - old_content.len))
 
-    ensures_when(
-        msg0.len == 0 && msg1.len == 0,
-        new_content[0:old_offset] == old_content[0:old_offset]
-    )
+    if msg0.len == 0 && msg1.len == 0:
+        assert(new_content[0:old_offset] == old_content[0:old_offset])

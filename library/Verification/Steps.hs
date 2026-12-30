@@ -1,7 +1,7 @@
 module Verification.Steps
     ( Cursor(..), RunState(..), Notification(..), Value(..), Frame(..), Machine(..), Step(..), Progress(..)
     , defaultMaxSteps, start, bind, get, completedLocal, asInt, asString, asBool, asID, asTuple, asRef, asMaybeRef
-    , advance, runProgram, wake
+    , advance, runProgram, wake, setInitialLocal
     ) where
 
 import Primitives.AtomicBool (BoolToken)
@@ -63,6 +63,11 @@ wake :: Machine -> Machine
 wake machine = case cursor machine of
     Done -> machine
     At _ -> machine {runState = Running}
+
+setInitialLocal :: String -> Value -> Machine -> Machine
+setInitialLocal key value machine = case frames machine of
+    frame : rest -> machine {frames = bind key value frame : rest}
+    [] -> machine {frames = [Frame [(key, value)] Nothing]}
 
 bind :: String -> Value -> Frame -> Frame
 bind name value frame = frame {locals = (name, value) : filter ((/= name) . fst) (locals frame)}

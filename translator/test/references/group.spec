@@ -28,7 +28,7 @@ first() -> ItemRef:
     let found = self.items.find(\item -> item.count == 0)
     IF Just(ref) == found:
         RETURN ref
-    ensures(False)
+    assert(False)
 
 lookup(target: Int) -> ItemRef:
     let found = self.items.find(\item -> item.value == target)
@@ -37,7 +37,7 @@ lookup(target: Int) -> ItemRef:
     let fallback = self.items.find(\item -> item.count == item.count)
     IF Just(ref) == fallback:
         RETURN ref
-    ensures(False)
+    assert(False)
 
 set(ref: ItemRef, value: Int, count: Int, flag: Bool):
     ref.value = value
@@ -83,9 +83,9 @@ markAndRead(target: Int, value: Int, count: Int, flag: Bool) -> Bool:
         let readValue = ref.value
         let readCount = ref.count
         let readFlag = ref.flag
-        ensures(readValue == value)
-        ensures(readCount == count)
-        ensures(readFlag == flag)
+        assert(readValue == value)
+        assert(readCount == count)
+        assert(readFlag == flag)
         RETURN True
     RETURN False
 

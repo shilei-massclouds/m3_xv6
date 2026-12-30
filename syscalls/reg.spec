@@ -1,1 +1,1 @@
-union Reg = Int | String
+union Reg = EmptyReg | Int | String

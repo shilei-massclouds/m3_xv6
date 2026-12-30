@@ -4,4 +4,4 @@ main():
     let before = global.counter.value
     START worker0, worker1
     JOIN worker0, worker1
-    ensures(global.counter.value == before + 2)
+    assert(global.counter.value == before + 2)

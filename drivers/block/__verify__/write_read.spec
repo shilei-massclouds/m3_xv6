@@ -4,4 +4,5 @@ main():
     let ret = global.disk.write(index, data)
     let (rret, read_back) = global.disk.read(index)
 
-    ensures_when(ret == 0 && rret == 0, read_back == data)
+    if ret == 0 && rret == 0:
+        assert(read_back == data)

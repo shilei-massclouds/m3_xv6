@@ -3,7 +3,7 @@ atomic:
     StringToken.*
     AtomicBool.*
 
-globals:
+global:
     file_table: FileTable = newFileTable()
     inode_table: InodeTable = newInodeTable()
     root_dirents: [Dentry] = newList(4, [

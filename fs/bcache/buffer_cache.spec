@@ -41,4 +41,4 @@ bget(blockno: Int) -> BufferRef:
         self.lock.release()
         RETURN ref
 
-    ensures(False)
+    assert(False)

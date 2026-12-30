@@ -24,6 +24,9 @@ falseIntToken = IntToken (SBV.literal 0) (SBV.literal False) Nothing
 
 data Predicate = Predicate SBV.SBool SBV.SBool
 
+negatePredicate :: Predicate -> Predicate
+negatePredicate (Predicate condition guard) = Predicate (SBV.sNot condition) guard
+
 infixr 3 .&&.
 infixr 2 .||.
 

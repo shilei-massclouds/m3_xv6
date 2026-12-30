@@ -28,7 +28,7 @@ first() -> ItemRef:
     let found = self.items.find(\\item -> item.count == item.count)
     IF Just(ref) == found:
         RETURN ref
-    ensures(False)
+    assert(False)
 
 writeCount(ref: ItemRef, count: Int):
     ref.count = count
@@ -65,7 +65,7 @@ def verify_spec(main_body):
     )
 
 
-def spec_files(initializer, *, item=ITEM, other=None, main_body="ensures(True)", methods=GROUP_METHODS):
+def spec_files(initializer, *, item=ITEM, other=None, main_body="assert(True)", methods=GROUP_METHODS):
     files = {
         "item.spec": item,
         "group.spec": group_spec(initializer, methods=methods, imports=("item.spec",)),
@@ -136,7 +136,7 @@ class TranslateErrorTests(unittest.TestCase):
                 main_body="""\
                 let ref = global.cache.inner.first()
                 let value = ref.missing
-                ensures(True)
+                assert(True)
                 """,
             ),
             "unknown Item field: missing",
@@ -160,7 +160,7 @@ props:
                 main_body="""\
                 let ref = global.cache.inner.first()
                 let value = ref.others
-                ensures(True)
+                assert(True)
                 """,
             ),
             "reference field access requires a scalar field: others",
@@ -184,7 +184,7 @@ props:
                 main_body="""\
                 let ref = global.cache.inner.first()
                 let value = ref.child
-                ensures(True)
+                assert(True)
                 """,
             ),
             "unsupported reference field type: Other",
@@ -196,7 +196,7 @@ props:
                 "newList(1, newItem())",
                 main_body="""\
                 let value = NullRef.value
-                ensures(True)
+                assert(True)
                 """,
             ),
             "unsupported field access in main(): value",
@@ -209,7 +209,7 @@ props:
                 main_body="""\
                 let ref = global.cache.inner.first()
                 global.cache.inner.writeCount(ref, newString())
-                ensures(True)
+                assert(True)
                 """,
             ),
             "writeCount argument expects Int, got String",
@@ -221,7 +221,7 @@ props:
                 "newList(1, newItem())",
                 main_body="""\
                 let item = newItem(newString(), 1, True)
-                ensures(True)
+                assert(True)
                 """,
             ),
             "newItem property value expects Int, got String",
@@ -241,7 +241,7 @@ globals:
     root: Root = newRoot()
 
 main():
-    ensures(True)
+    assert(True)
 """
         self.assert_translate_error(
             files,
@@ -262,11 +262,107 @@ refs:
 
 main():
     let value = global.left.value
-    ensures(value == value)
+    assert(value == value)
 """,
         }
         result = self.translate(files)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_union_list_like_current_and_main_if_translate(self):
+        files = {
+            "reg.spec": "union Reg = EmptyReg | Int | String\n",
+            "bag.spec": """\
+props:
+    files: [Int] = newList(2, 0)
+
+list-like:
+    files
+
+size() -> Int:
+    RETURN self.len()
+""",
+            "worker.spec": """\
+current:
+    reg: Reg = Reg.emptyReg()
+    bag: Bag = newBag()
+
+entry():
+    current.reg.setInt(3)
+    let n = current.reg.toInt()
+    assert(n == 3)
+    current.bag[1] = 4
+""",
+            "dummy.spec": "props:\n    v: Int = 0\n",
+            "__verify__.spec": """\
+global:
+    dummy: Dummy = newDummy()
+
+main():
+    let w = newWorker()
+    w.reg.setInt(7)
+    START w
+    JOIN w
+    let n = w.reg.toInt()
+    assert(n == 3)
+    assert(w.bag.len() == 2)
+    if n >= 0:
+        let x = w.bag[1]
+        assert(x == 4)
+    else:
+        assert(n < 0)
+""",
+        }
+        result = self.translate(files)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_main_process_local_write_after_start_is_rejected(self):
+        files = {
+            "reg.spec": "union Reg = EmptyReg | Int | String\n",
+            "worker.spec": """\
+current:
+    reg: Reg = Reg.emptyReg()
+
+entry():
+    current.reg.setInt(1)
+""",
+            "dummy.spec": "props:\n    v: Int = 0\n",
+            "__verify__.spec": """\
+global:
+    dummy: Dummy = newDummy()
+
+main():
+    let w = newWorker()
+    START w
+    JOIN w
+    w.reg.setInt(2)
+    assert(True)
+""",
+        }
+        self.assert_translate_error(files, "process local state is read-only after START")
+
+    def test_lowercase_if_body_rejects_state_changes(self):
+        files = {
+            "worker.spec": """\
+current:
+    x: Int = newInt()
+
+entry():
+    if current.x == 0:
+        current.x = 1
+""",
+            "dummy.spec": "props:\n    v: Int = 0\n",
+            "__verify__.spec": """\
+global:
+    dummy: Dummy = newDummy()
+
+main():
+    let w = newWorker()
+    START w
+    JOIN w
+    assert(True)
+""",
+        }
+        self.assert_translate_error(files, "lowercase if body is read-only")
 
     def test_supported_list_forms_translate(self):
         files = spec_files(

@@ -156,16 +156,36 @@ def local_model_leaves(model, models, path=(), ancestors=()):
     return leaves
 
 
+def union_payload_variant(variant):
+    return variant in {"Int", "String"}
+
+
+def canonical_union_variant(union_name, name):
+    variants = UNION_TYPES.get(union_name, ())
+    if name in variants:
+        return name
+    for variant in variants:
+        if variant[:1].lower() + variant[1:] == name or variant.casefold() == name.casefold():
+            return variant
+    return None
+
+
 def union_constructor(expr):
-    if expr.kind != "call" or len(expr.children) != 2:
+    if expr.kind != "call":
         return None
     callee = expr.children[0]
     if callee.kind != "field" or callee.children[0].kind != "name":
         return None
     union_name = callee.children[0].value
-    if union_name not in UNION_TYPES or callee.value not in UNION_TYPES[union_name]:
+    if union_name not in UNION_TYPES:
         return None
-    return union_name, callee.value
+    variant = canonical_union_variant(union_name, callee.value)
+    if variant is None:
+        return None
+    expected_children = 2 if union_payload_variant(variant) else 1
+    if len(expr.children) != expected_children:
+        return None
+    return union_name, variant
 
 
 def parse_type(text, line):
@@ -224,9 +244,10 @@ def signature(section):
 class Compiler:
     def __init__(self, root, models, points, parse_body, conditional, processes=(), shared_name=None,
                  atomic_types=None, current_locals=None, skip_global=False, self_path=(), root_model=None,
-                 collect_value_objects=False):
+                 collect_value_objects=False, lower_if=None):
         self.root, self.models, self.points = root, models, points
         self.parse_body, self.conditional = parse_body, conditional
+        self.lower_if = lower_if
         self.processes, self.shared_name = processes, shared_name
         self.skip_global = skip_global
         self.self_path = tuple(self_path)
@@ -241,6 +262,7 @@ class Compiler:
         self.atomic_types = atomic_types or {}
         self.code, self.labels, self.methods, self.receivers = [], {}, {}, {}
         self.union_refs = set()
+        self.assert_guards = []
         self.named_labels = {}
         self.last_shared = None
         self.array_sizes = {}
@@ -392,8 +414,8 @@ class Compiler:
             if self.block(statements, env, path, method.result):
                 if method.result != "Unit":
                     last = statements[-1] if statements else None
-                    if (last is not None and not isinstance(last, self.conditional)
-                            and re.fullmatch(r"ensures\s*\(\s*False\s*\)", last.text)):
+                    if (last is not None and not isinstance(last, (self.conditional, self.lower_if))
+                            and re.fullmatch(r"assert\s*\(\s*False\s*\)", last.text)):
                         self.emit('Return (\\_ -> error "method ended after a failed assertion")')
                     else:
                         raise method.section.header.error("every method path must RETURN a value")
@@ -619,6 +641,144 @@ class Compiler:
         reads.append(list_path)
         return token, code
 
+    def emit_union_check(self, union_name, variant, code, line):
+        if "shared" in code:
+            raise line.error("checked union access requires a local snapshot value")
+        source = quoted(f"{line.path.name}:{line.number}")
+        condition = f"(Atomic.asPredicate ({union_name}.is{variant} {code}))"
+        for guard in reversed(self.assert_guards):
+            condition = f"(guardAssertion {guard} {condition})"
+        self.emit(f"Assert {source} ({local_function(condition)})")
+
+    def union_receiver(self, expr, env, receiver, line):
+        if expr.kind == "name" and expr.value in env:
+            token, key = env[expr.value]
+            if token in UNION_TYPES:
+                return token, f"(get {quoted(key)} frame)"
+            return None
+        if expr.kind == "field":
+            if expr.children == (Expr("name", "current"),):
+                token = self.current_locals.get(expr.value)
+                if token in UNION_TYPES:
+                    return token, f"(get {quoted('current.' + expr.value)} frame)"
+                return None
+            try:
+                path = self.object_path(expr, receiver, line)
+                if not path:
+                    return None
+                token = self.field_type(path, line)
+            except SpecError:
+                return None
+            if token in UNION_TYPES:
+                if not self.is_local_path(path):
+                    raise line.error("checked union access requires a local snapshot value")
+                return token, f"(get {quoted(self.local_key(path))} frame)"
+        return None
+
+    def union_accessor(self, union_name, method_name, code, line):
+        if not method_name.startswith("to"):
+            raise line.error(f"unknown union method: {method_name}")
+        wanted = method_name[2:]
+        variant = canonical_union_variant(union_name, wanted)
+        if variant is None or not union_payload_variant(variant):
+            raise line.error(f"{union_name} has no checked accessor {method_name}")
+        self.union_refs.add(union_name)
+        self.emit_union_check(union_name, variant, code, line)
+        return normalize_type(variant), f"({union_name}.to{variant} {code})"
+
+    def list_like_info(self, path, line):
+        model = self.receivers.get(path)
+        if model is None or model.list_like is None:
+            return None
+        prop = next((item for item in model.props if item.name == model.list_like), None)
+        if prop is None or not prop.is_array or not isinstance(prop.array_count, int):
+            raise line.error(f"invalid list-like property on {model.name}")
+        return (*path, model.list_like), prop
+
+    def bind_destination(self, destination, token, code):
+        if destination is None:
+            return
+        binding = f"bind {quoted(destination)} {self.pack(token, code)} frame"
+        self.emit(f"Local (\\frame -> {binding})")
+
+    def compile_lower_if(self, statement, inherited_env, receiver, result_type):
+        line = statement.line
+        token, condition_code, reads = self.expression(statement.condition, inherited_env, receiver, line)
+        if token != "Bool":
+            raise line.error("lowercase if requires a Bool condition")
+        if reads:
+            raise line.error("lowercase if condition must use local snapshot values")
+        guard = f"(Atomic.asPredicate {condition_code})"
+
+        def compile_branch(statements, env, guards):
+            saved_guards = self.assert_guards
+            self.assert_guards = guards
+            try:
+                compile_branch_items(statements, env, guards)
+            finally:
+                self.assert_guards = saved_guards
+
+        def compile_branch_items(statements, env, guards):
+            for item in statements:
+                item_line = item.line if isinstance(item, (self.conditional, self.lower_if)) else item
+                if isinstance(item, self.conditional):
+                    raise item_line.error("uppercase IF is not allowed inside a lowercase if body")
+                if isinstance(item, self.lower_if):
+                    compile_lower_if_guarded(item, env, guards)
+                    continue
+                text = item.text
+                if text.startswith("assert(") and text.endswith(")"):
+                    assertion_token, assertion_code, assertion_reads = self.expression(
+                        expression(item, text[7:-1]), env, receiver, item)
+                    if assertion_token != "Bool":
+                        raise item.error("assert requires a Bool condition")
+                    if assertion_reads:
+                        raise item.error("assert inside lowercase if must use local snapshot values")
+                    predicate = f"(Atomic.asPredicate {assertion_code})"
+                    for outer in reversed(guards):
+                        predicate = f"(guardAssertion {outer} {predicate})"
+                    source = quoted(f"{item.path.name}:{item.number}")
+                    self.emit(f"Assert {source} ({local_function(predicate)})")
+                    continue
+                match = re.fullmatch(r"let\s+([a-z][A-Za-z0-9_]*)\s*=\s*(.+)", text)
+                if match:
+                    name, rhs = match.groups()
+                    if name in {"self", "current", "global"}:
+                        raise item.error(f"{name} is reserved")
+                    key = f"local_{item.path.stem}_{item.number}_{name}"
+                    before_code = len(self.code)
+                    before_alloc = self.next_alloc
+                    token = self.bind_expression(expression(item, rhs), env, receiver, item, key)
+                    new_steps = self.code[before_code:]
+                    if self.next_alloc != before_alloc or any(
+                            not (step.startswith("Local ") or step.startswith("Assert ")) for step in new_steps):
+                        del self.code[before_code:]
+                        raise item.error("lowercase if body must be read-only; use IF for state changes")
+                    env[name] = (token, key)
+                    continue
+                raise item_line.error(
+                    "lowercase if body is read-only: only let, assert, and nested lowercase if are allowed")
+
+        def compile_lower_if_guarded(item, env, guards):
+            saved_guards = self.assert_guards
+            self.assert_guards = guards
+            try:
+                tok, code, branch_reads = self.expression(item.condition, env, receiver, item.line)
+            finally:
+                self.assert_guards = saved_guards
+            if tok != "Bool":
+                raise item.line.error("lowercase if requires a Bool condition")
+            if branch_reads:
+                raise item.line.error("lowercase if condition must use local snapshot values")
+            predicate = f"(Atomic.asPredicate {code})"
+            compile_branch(item.yes, env.copy(), [*guards, predicate])
+            if item.no:
+                compile_branch(item.no, env.copy(), [*guards, f"(negatePredicate {predicate})"])
+
+        compile_branch(statement.yes, inherited_env.copy(), [guard])
+        if statement.no:
+            compile_branch(statement.no, inherited_env.copy(), [f"(negatePredicate {guard})"])
+
     def value(self, expr, env, receiver, line, reads):
         def sub(term):
             return self.value(term, env, receiver, line, reads)
@@ -692,6 +852,9 @@ class Compiler:
             return token, self.access(path)
         if kind == "index":
             array_path = self.object_path(terms[0], receiver, line)
+            list_info = self.list_like_info(array_path, line)
+            if list_info is not None:
+                array_path, _ = list_info
             if self.is_local_list(array_path):
                 element_token, count = self.local_list_info(array_path, line)
                 index_token, index_code = sub(terms[1])
@@ -744,27 +907,45 @@ class Compiler:
                 expect(token, "Int")
             function = "slice" if len(bounds) == 2 else "sliceFrom"
             return "String", f"(Strings.{function} {' '.join(code for _, code in bounds)} {source})"
-        if kind == "call" and terms[0].kind == "field" and len(terms) == 2:
-            base = terms[0].children[0]
-            if base.kind == "name" and base.value in UNION_TYPES:
-                union_name = base.value
-                variant = terms[0].value
-                variants = UNION_TYPES[union_name]
-                if variant not in variants:
-                    raise line.error(f"{union_name} has no variant {variant}")
-                index = variants.index(variant)
-                arg_token, arg_code = sub(terms[1])
-                expect(arg_token, variant)
-                self.union_refs.add(union_name)
-                return union_name, f"(VSum {index} ({self.pack(arg_token, arg_code)}))"
+        if kind == "call" and union_constructor(expr) is not None:
+            union_name, variant = union_constructor(expr)
+            index = UNION_TYPES[union_name].index(variant)
+            self.union_refs.add(union_name)
+            if not union_payload_variant(variant):
+                return union_name, f"(VSum {index} VUnit)"
+            arg_token, arg_code = sub(expr.children[1])
+            expect(arg_token, normalize_type(variant))
+            return union_name, f"(VSum {index} ({self.pack(arg_token, arg_code)}))"
+        if kind == "call" and terms[0].kind == "field":
+            callee = terms[0]
+            args = terms[1:]
+            receiver_expr = callee.children[0]
+            union = self.union_receiver(receiver_expr, env, receiver, line)
+            if union is not None:
+                if args:
+                    raise line.error(f"union method {callee.value} expects no arguments")
+                union_name, code = union
+                return self.union_accessor(union_name, callee.value, code, line)
+            if callee.value == "len" and not args:
+                try:
+                    receiver_path = self.object_path(receiver_expr, receiver, line)
+                except SpecError:
+                    receiver_path = None
+                if receiver_path is not None:
+                    list_info = self.list_like_info(receiver_path, line)
+                    if list_info is not None:
+                        _, prop = list_info
+                        return "Int", str(prop.array_count)
         if kind == "call" and terms[0].kind == "name" and len(terms) == 2:
             accessor = terms[0].value
             if accessor.startswith("to"):
                 variant = accessor[2:]
                 arg_token, arg_code = sub(terms[1])
-                if arg_token in UNION_TYPES and variant in UNION_TYPES[arg_token]:
-                    self.union_refs.add(arg_token)
-                    return normalize_type(variant), f"({arg_token}.{accessor} {arg_code})"
+                if arg_token in UNION_TYPES:
+                    canonical = canonical_union_variant(arg_token, variant)
+                    if canonical is None or not union_payload_variant(canonical):
+                        raise line.error(f"{arg_token} has no checked accessor {accessor}")
+                    return self.union_accessor(arg_token, f"to{canonical}", arg_code, line)
         if kind == "call" and terms[0] == Expr("name", "repeatByte"):
             _, *args = terms
             if len(args) != 2 or args[0].kind != "integer":
@@ -795,10 +976,12 @@ class Compiler:
         if union_constructor(expr) is not None:
             union_name, variant = union_constructor(expr)
             index = UNION_TYPES[union_name].index(variant)
+            self.union_refs.add(union_name)
+            if not union_payload_variant(variant):
+                return union_name, f"(VSum {index} VUnit)"
             arg_token, arg_code = self.compile_value(expr.children[1], env, receiver, line, reads)
             if arg_token != normalize_type(variant):
                 raise line.error(f"expected {variant}, got {arg_token}")
-            self.union_refs.add(union_name)
             return union_name, f"(VSum {index} ({self.pack(arg_token, arg_code)}))"
         if expr.kind == "call" and expr.children[0].kind == "name":
             callee = expr.children[0].value
@@ -910,12 +1093,71 @@ class Compiler:
         self.emit(f"Local (\\frame -> {binding})")
         return maybe_token
 
+    def union_call(self, union_name, base_expr, base_code, name, args, env, receiver, line, destination):
+        if name.startswith("to"):
+            if args:
+                raise line.error(f"union accessor {name} expects no arguments")
+            if destination is None:
+                self.union_accessor(union_name, name, base_code, line)
+                return "Unit"
+            token, code = self.union_accessor(union_name, name, base_code, line)
+            self.bind_destination(destination, token, code)
+            return token
+        if not name.startswith("set"):
+            raise line.error(f"unknown union method: {name}")
+        variant = canonical_union_variant(union_name, name[3:])
+        if variant is None or not union_payload_variant(variant):
+            raise line.error(f"{union_name} has no setter {name}")
+        if len(args) != 1:
+            raise line.error(f"{union_name}.{name} expects one argument")
+        if destination is not None:
+            raise line.error(f"{name} does not return a value")
+        reads = []
+        rhs_token, rhs_code = self.compile_value(args[0], env, receiver, line, reads)
+        if reads:
+            raise line.error("read each shared field into a local on a separate line")
+        expected = normalize_type(variant)
+        if rhs_token != expected:
+            raise line.error(f"{name} expects {expected}, got {rhs_token}")
+        index = UNION_TYPES[union_name].index(variant)
+        union_code = f"(VSum {index} ({self.pack(rhs_token, rhs_code)}))"
+        self.union_refs.add(union_name)
+        if base_expr.kind == "name" and base_expr.value in env:
+            token, key = env[base_expr.value]
+            if token != union_name:
+                raise line.error(f"expected {union_name}, got {token}")
+            self.emit(f"Local (\\frame -> bind {quoted(key)} {self.pack(union_name, union_code)} frame)")
+            return "Unit"
+        if base_expr.kind == "field" and base_expr.children == (Expr("name", "current"),):
+            token = self.current_locals.get(base_expr.value)
+            if token != union_name:
+                raise line.error(f"expected {union_name} receiver for {name}")
+            key = f"current.{base_expr.value}"
+            self.emit(f"Local (\\frame -> bind {quoted(key)} {self.pack(union_name, union_code)} frame)")
+            return "Unit"
+        path = self.object_path(base_expr, receiver, line)
+        if self.field_type(path, line) != union_name:
+            raise line.error(f"expected {union_name} receiver for {name}")
+        if self.is_local_path(path):
+            key = self.local_key(path)
+            self.emit(f"Local (\\frame -> bind {quoted(key)} {self.pack(union_name, union_code)} frame)")
+        elif self.is_value_path(path) or self.is_ref_path(path):
+            raise line.error("union setter receiver must be a local or shared field")
+        else:
+            self.shared(line, "write-" + ".".join(path), f"({self.update(path, union_code)}, frame)")
+        return "Unit"
+
     def call(self, expr, env, receiver, line, destination=None):
         if expr.kind != "call":
             raise line.error("expected a method call")
         callee, *args = expr.children
         if callee.kind == "field":
             base = callee.children[0]
+            union = self.union_receiver(base, env, receiver, line)
+            if union is not None:
+                union_name, base_code = union
+                return self.union_call(union_name, base, base_code, callee.value, args,
+                                       env, receiver, line, destination)
             if base.kind == "name" and base.value in env:
                 base_token, base_key = env[base.value]
                 if base_token in VALUE_OBJECTS:
@@ -929,6 +1171,15 @@ class Compiler:
         else:
             raise line.error("expected a method call with an explicit receiver, "
                              "such as self.method(...) or global.object.method(...)")
+        if name == "len" and not args and target in self.receivers:
+            model = self.receivers[target]
+            if model.list_like is not None:
+                prop = next((item for item in model.props if item.name == model.list_like), None)
+                if prop is None or not prop.is_array or not isinstance(prop.array_count, int):
+                    raise line.error(f"invalid list-like property on {model.name}")
+                code = str(prop.array_count)
+                self.bind_destination(destination, "Int", code)
+                return "Int"
         if target in self.list_models:
             if name == "find":
                 return self.find_call(target, args, env, receiver, line, destination)
@@ -1055,10 +1306,12 @@ class Compiler:
         env = inherited.copy()
         falls = True
         for statement in statements:
-            line = statement.line if isinstance(statement, self.conditional) else statement
+            line = statement.line if isinstance(statement, (self.conditional, self.lower_if)) else statement
             if not falls:
                 raise line.error("unreachable statement after RETURN")
-            if isinstance(statement, self.conditional):
+            if isinstance(statement, self.lower_if):
+                self.compile_lower_if(statement, env, receiver, result_type)
+            elif isinstance(statement, self.conditional):
                 pattern = self.just_pattern(statement.condition, env)
                 yes, no, end = self.label(), self.label(), self.label()
                 if pattern is not None:
@@ -1121,10 +1374,10 @@ class Compiler:
                         raise line.error(f"expected RETURN {result_type}, got Unit")
                     self.emit("Return (\\_ -> VUnit)")
                 falls = False
-            elif line.text.startswith("ensures(") and line.text.endswith(")"):
-                token, code, _ = self.expression(expression(line, line.text[8:-1]), env, receiver, line)
+            elif line.text.startswith("assert(") and line.text.endswith(")"):
+                token, code, _ = self.expression(expression(line, line.text[7:-1]), env, receiver, line)
                 if token != "Bool":
-                    raise line.error("ensures requires a Bool condition")
+                    raise line.error("assert requires a Bool condition")
                 source = quoted(f"{line.path.name}:{line.number}")
                 self.emit(f"Assert {source} ({local_function('Atomic.asPredicate ' + code)})")
             elif line.text.startswith("LABEL:"):
@@ -1153,6 +1406,8 @@ class Compiler:
                 match = re.fullmatch(r"let\s+([a-z][A-Za-z0-9_]*)\s*=\s*(.+)", line.text)
                 tuple_match = re.fullmatch(r"let\s+\((.+)\)\s*=\s*(.+)", line.text)
                 array_assignment = re.fullmatch(r"((?:self|current|global)(?:\.[a-z][A-Za-z0-9_]*)+\[[^:\]]+\])\s*=\s*(.+)", line.text)
+                list_like_assignment = re.fullmatch(
+                    r"((?:self|current|global)(?:\.[a-z][A-Za-z0-9_]*)*)\[([^:\]]+)\]\s*=\s*(.+)", line.text)
                 assignment = re.fullmatch(r"((?:self|current|global)(?:\.[a-z][A-Za-z0-9_]*)+)\s*=\s*(.+)", line.text)
                 ref_assignment = re.fullmatch(
                     r"([a-z][A-Za-z0-9_]*)\s*\.\s*([a-z][A-Za-z0-9_]*)\s*=(?!=)\s*(.+)", line.text)
@@ -1192,6 +1447,9 @@ class Compiler:
                     lhs, rhs = array_assignment.groups()
                     lhs_expr = expression(line, lhs)
                     array_path = self.object_path(lhs_expr.children[0], receiver, line)
+                    list_info = self.list_like_info(array_path, line)
+                    if list_info is not None:
+                        array_path, _ = list_info
                     if self.is_local_list(array_path):
                         element_token, count = self.local_list_info(array_path, line)
                         index_token, index_code = self.expression(lhs_expr.children[1], env, receiver, line)[:2]
@@ -1217,6 +1475,26 @@ class Compiler:
                                    f"(Strings.sliceFrom ((({index_code}) + 1) * {size}) {access}))")
                     self.shared(line, "write-" + ".".join(array_path),
                                 f"({self.update(array_path, replacement)}, frame)")
+                elif list_like_assignment:
+                    base_text, index_text, rhs = list_like_assignment.groups()
+                    base_expr = expression(line, base_text)
+                    receiver_path = self.object_path(base_expr, receiver, line)
+                    info = self.list_like_info(receiver_path, line)
+                    if info is None:
+                        raise line.error(f"indexing requires a list-like object: {base_text}")
+                    array_path, prop = info
+                    element_token = array_element_token(prop, self.models)
+                    if element_token is None or not isinstance(prop.array_count, int):
+                        raise line.error(f"unsupported list-like element type on {prop.name}")
+                    if not self.is_local_list(array_path):
+                        raise line.error("list-like assignment requires a process-local list")
+                    index_token, index_code = self.expression(expression(line, index_text), env, receiver, line)[:2]
+                    if index_token != "Int" and index_token not in REF_TYPES:
+                        raise line.error("array index must be Int")
+                    token, value_code = self.expression(expression(line, rhs), env, receiver, line)[:2]
+                    if token != element_token:
+                        raise line.error(f"array element must be {element_token}")
+                    self.local_list_update(array_path, index_code, value_code, element_token, prop.array_count)
                 elif assignment:
                     lhs, rhs = assignment.groups()
                     lhs_expr = expression(line, lhs)

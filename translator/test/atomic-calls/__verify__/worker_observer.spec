@@ -5,6 +5,6 @@ main():
     let before = global.counter.value
     START worker, observer
     JOIN worker, observer
-    ensures(global.counter.value == before + 1)
-    ensures(observer.id == observer_id)
-    ensures(observer.ret == before || observer.ret == before + 1)
+    assert(global.counter.value == before + 1)
+    assert(observer.id == observer_id)
+    assert(observer.ret == before || observer.ret == before + 1)
