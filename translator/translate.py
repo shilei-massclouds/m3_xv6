@@ -61,6 +61,12 @@ class Model:
 
 
 @dataclass(frozen=True)
+class SharedRoot:
+    type_name: str
+    field_name: str | None = None
+
+
+@dataclass(frozen=True)
 class Conditional:
     line: Line
     condition: Expr
@@ -142,7 +148,7 @@ def parse_refs(section):
     names = {"id"}
     for line in section.flat_body():
         match = re.fullmatch(
-            rf"({IDENTIFIER})\s*:\s*ListItemRef\s*<\s*({IDENTIFIER})\s*,\s*self((?:\.[a-z][A-Za-z0-9_]*)+)\s*,\s*({IDENTIFIER})\s*>",
+            rf"({IDENTIFIER})\s*:\s*ListItemRef\s*<\s*({IDENTIFIER})\s*,\s*(?:self|global)((?:\.[a-z][A-Za-z0-9_]*)+)\s*,\s*({IDENTIFIER})\s*>",
             line.text)
         if not match:
             raise line.error("expected Name: ListItemRef<Target, self.list, Int>")
@@ -800,7 +806,7 @@ def object_source(spec, models, points, processes=(), shared=None, atomic_types=
                   self_path=(), root_model=None, local_only=False, collect_value_objects=False):
     compiler = Compiler(spec, models, points, parse_method_body, Conditional,
                         () if local_only else processes,
-                        shared.name if shared else None, atomic_types, current_locals,
+                        shared.field_name if shared else None, atomic_types, current_locals,
                         self_path=self_path, root_model=root_model,
                         collect_value_objects=collect_value_objects)
     code = "" if local_only else compiler.build()
@@ -1015,7 +1021,8 @@ def scheduled_targets(line, keyword, slots, local=False):
     return result
 
 
-def main_body(section, processes, slots, shared, shared_model, models, local=False, root_compiled=()):
+def main_body(section, processes, slots, shared, shared_model, models, local=False, root_compiled=(),
+              implicit_global=False):
     root_compiled = set(root_compiled)
     def process_local_types(spec):
         return {prop.name: normalize_type(prop.type_name) for prop in spec.props}
@@ -1033,11 +1040,12 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
     started = set()
     paths_by_model = model_paths(models, shared_model.name)
     ref_paths = {}
+    path_prefix = () if implicit_global else (shared.field_name,)
     for owner_name, spec in models.items():
         owner_paths = paths_by_model.get(owner_name, [])
         if len(owner_paths) == 1:
             for ref in spec.refs:
-                ref_paths[ref.name] = (*owner_paths[0], *ref.path)
+                ref_paths[ref.name] = (*path_prefix, *owner_paths[0], *ref.path)
 
     def append_steps(steps):
         body.extend(f"    {step}" for step in steps)
@@ -1125,19 +1133,28 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
             rooted = rooted.children[0]
         if rooted == Expr("name", "global"):
             path = field_path(expr, compiler.line)
-            if not path or path[0] != shared.name or len(path) < 2:
-                raise compiler.line.error(
-                    f"main() must read a scalar field on global.{shared.name}")
-            model = shared_model
-            token = None
             code = [compiler.bindings["global"], *path]
-            for index, part in enumerate(path[1:], start=1):
+            if implicit_global:
+                if not path:
+                    raise compiler.line.error("expected a field on global")
+                if path == ["id"]:
+                    return "ID", ".".join(code)
+                parts = path
+                model = shared_model
+            else:
+                if not path or path[0] != shared.field_name or len(path) < 2:
+                    raise compiler.line.error(
+                        f"main() must read a scalar field on global.{shared.field_name}")
+                parts = path[1:]
+                model = shared_model
+            token = None
+            for index, part in enumerate(parts):
                 if model is None:
-                    if token == "String" and part == "len" and index == len(path) - 1:
+                    if token == "String" and part == "len" and index == len(parts) - 1:
                         return "Int", f"({'.'.join(code)})"
                     raise compiler.line.error(f"unsupported field access in main(): {part}")
                 if part == "id":
-                    if index != len(path) - 1:
+                    if index != len(parts) - 1:
                         raise compiler.line.error(f"unsupported field access in main(): {field}")
                     return "ID", ".".join(code)
                 prop = next((prop for prop in model.props if prop.name == part), None)
@@ -1147,7 +1164,7 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
                 child = models.get(prop.type_name)
                 if (child is not None and child.entry is None
                         and child.alias_size is None and child.variants is None):
-                    if index == len(path) - 1:
+                    if index == len(parts) - 1:
                         raise compiler.line.error(
                             f"main() must read a scalar field, not global.{'.'.join(path)}")
                     model = child
@@ -1178,8 +1195,7 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
             if list_path is None:
                 raise compiler.line.error(
                     f"reference {token} has no unique path from the shared root")
-            list_access = f"{compiler.bindings['global']}.{shared.name}"
-            list_access += "".join(f".{part}" for part in list_path)
+            list_access = compiler.bindings["global"] + "".join(f".{part}" for part in list_path)
             refined = f"(Prelude.fst (refineBy (>= 0) ({base_code})))"
             getter = f"(\\item -> item.{field})"
             return (result_token,
@@ -1207,8 +1223,19 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
         return [*field_path(expr.children[0], line), expr.value]
 
     def resolve_receiver(path, line):
-        if not path or path[0] != shared.name:
-            raise line.error(f"expected a method on global.{shared.name}")
+        if implicit_global:
+            if not path:
+                raise line.error("expected a method on global")
+            model = shared_model
+            for field in path:
+                prop = next((prop for prop in model.props if prop.name == field), None)
+                if (prop is None or prop.is_array or prop.type_name not in models
+                        or models[prop.type_name].entry is not None):
+                    raise line.error(f"unknown property: {'.'.join(path)}")
+                model = models[prop.type_name]
+            return model
+        if not path or path[0] != shared.field_name:
+            raise line.error(f"expected a method on global.{shared.field_name}")
         model = shared_model
         for field in path[1:]:
             prop = next((prop for prop in model.props if prop.name == field), None)
@@ -1221,6 +1248,8 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
         return ".".join([current, *path])
 
     def update_expression(current, path, value):
+        if not path:
+            return value
         field, *rest = path
         if rest:
             nested = update_expression(f"{current}.{field}", rest, value)
@@ -1253,13 +1282,17 @@ def main_body(section, processes, slots, shared, shared_model, models, local=Fal
             elif token != expected:
                 raise line.error(f"{method.name} argument expects {expected}, got {token}")
             argument_codes.append(code)
-        call_path = receiver_path[:1] if receiver_model.name in root_compiled else receiver_path
+        if implicit_global:
+            call_path = [] if receiver_model.name in root_compiled else receiver_path
+        else:
+            call_path = receiver_path[:1] if receiver_model.name in root_compiled else receiver_path
         parameters = [receiver_expression(current, call_path), *argument_codes]
         argument = f"({', '.join(parameters)})" if args else parameters[0]
         version += 1
         receiver = f"receiver{version}"
         updated = f"_global{version}"
-        module = "SharedObject" if receiver_model.name == shared.type_name else receiver_model.name
+        module = (receiver_model.name
+                  if implicit_global or receiver_model.name != shared.type_name else "SharedObject")
         body.append(f"    ({receiver}, {destination or '_'}) <- {module}.{method.name} {argument}")
         body.append(f"    let {updated} = {update_expression(current, call_path, receiver)}")
         bindings["global"] = updated
@@ -1384,13 +1417,21 @@ def verification_sections(path):
     if blocks and blocks[0].header.text == "atomic:":
         atomic = blocks[0].flat_body()
         blocks = blocks[1:]
-    if [block.header.text for block in blocks] == ["globals:", "main():"]:
-        return atomic, fields(blocks[0]), [(None, blocks[1])]
-    if [block.header.text for block in blocks] != ["globals:", "scenario:"]:
+    if not blocks or blocks[0].header.text != "globals:":
+        raise SpecError(f"{path}: expected optional atomic section, globals, then main() or scenario")
+    globals_ = fields(blocks[0])
+    blocks = blocks[1:]
+    refs = ()
+    if blocks and blocks[0].header.text == "refs:":
+        refs = parse_refs(blocks[0])
+        blocks = blocks[1:]
+    if [block.header.text for block in blocks] == ["main():"]:
+        return atomic, globals_, refs, [(None, blocks[0])]
+    if [block.header.text for block in blocks] != ["scenario:"]:
         raise SpecError(f"{path}: expected optional atomic section, globals, then main() or scenario")
     scenarios = []
     names = set()
-    for line in blocks[1].flat_body():
+    for line in blocks[0].flat_body():
         name = line.text
         if not re.fullmatch(r"[a-z][A-Za-z0-9_]*", name) or name in names:
             raise line.error(f"invalid or duplicate scenario: {name}")
@@ -1401,8 +1442,8 @@ def verification_sections(path):
             raise SpecError(f"{source}: expected a single main() section")
         scenarios.append((name, scene[0]))
     if not scenarios:
-        raise blocks[1].header.error("expected at least one scenario")
-    return atomic, fields(blocks[0]), scenarios
+        raise blocks[0].header.error("expected at least one scenario")
+    return atomic, globals_, refs, scenarios
 
 
 def atomic_registry(lines, models):
@@ -1446,6 +1487,12 @@ def atomic_registry(lines, models):
 
 
 def local_scheduler(shared):
+    if shared.field_name is None:
+        get_shared = f"getShared state = state.sharedGlobal"
+        set_shared = f"setShared object state = state {{sharedGlobal = object}}"
+    else:
+        get_shared = f"getShared state = state.sharedGlobal.{shared.field_name}"
+        set_shared = f"setShared object state = state {{sharedGlobal = state.sharedGlobal {{{shared.field_name} = object}}}}"
     return f"""type ProcSlot = String
 
 data ScheduledProc = ScheduledProc {{id :: ID, steps :: [VM.Step {shared.type_name}], machine :: VM.Machine}}
@@ -1465,10 +1512,10 @@ slotName :: ProcSlot -> String
 slotName = Prelude.id
 
 getShared :: ScheduleState -> {shared.type_name}
-getShared state = state.sharedGlobal.{shared.name}
+{get_shared}
 
 setShared :: {shared.type_name} -> ScheduleState -> ScheduleState
-setShared object state = state {{sharedGlobal = state.sharedGlobal {{{shared.name} = object}}}}
+{set_shared}
 
 finishProc :: ScheduledProc -> VM.Machine -> ScheduledProc
 finishProc proc final = proc {{machine = final}}"""
@@ -1495,10 +1542,10 @@ slotName :: ProcSlot -> String
 slotName = show
 
 getShared :: Global -> {shared.type_name}
-getShared global = global.{shared.name}
+getShared global = global.{shared.field_name}
 
 setShared :: {shared.type_name} -> Global -> Global
-setShared object global = global {{{shared.name} = object}}"""
+setShared object global = global {{{shared.field_name} = object}}"""
 
 
 def validate_process_locals(processes, path, models):
@@ -1517,31 +1564,57 @@ def validate_process_locals(processes, path, models):
                             f"{baseline.name} and {spec.name} differ")
 
 
-def main_source(path, globals_, scenarios, models, template, replay_object, root_compiled=()):
-    for field in globals_:
-        if field.type_name not in models:
-            raise field.line.error(f"unknown model: {field.type_name}")
-        expected = Expr("call", children=(Expr("name", f"new{field.type_name}"),))
-        if field.initializer != expected:
-            raise field.line.error(f"expected new{field.type_name}()")
-    shared = [field for field in globals_ if models[field.type_name].entry is None]
-    processes = {field.name: models[field.type_name] for field in globals_ if models[field.type_name].entry is not None}
-    process_types = {spec.name for spec in processes.values()}
-    if len(shared) != 1 or len(process_types) > 1:
-        raise SpecError(f"{path}: expected one shared object and at most one global process type")
-    local = not processes
-    if scenarios[0][0] is not None and not local:
-        raise SpecError(f"{path}: scenario globals must not contain processes")
-    slots = {name: name[:1].upper() + name[1:] for name in processes}
-    members = ["id :: ID"] + [f"{field.name} :: {field.type_name}" for field in globals_]
-    initializers = "\n".join(f"    initial_{field.name} <- new{field.type_name}" for field in globals_)
-    assignments = ", ".join(["id = identity", *(f"{field.name} = initial_{field.name}" for field in globals_)])
-    shared_field = shared[0]
+def main_source(path, globals_, scenarios, models, template, replay_object, root_compiled=(),
+                implicit_global=False):
+    if implicit_global:
+        shared = SharedRoot("Global", None)
+        shared_model = models["Global"]
+        processes = {}
+        process_types = set()
+        local = True
+        slots = {}
+        members = ""
+        initializers = ""
+        assignments = ""
+        shared_field = shared
+        global_definition = ""
+        shared_import = "import Global (Global(..), newGlobal)"
+    else:
+        for field in globals_:
+            if field.type_name not in models:
+                raise field.line.error(f"unknown model: {field.type_name}")
+            expected = Expr("call", children=(Expr("name", f"new{field.type_name}"),))
+            if field.initializer != expected:
+                raise field.line.error(f"expected new{field.type_name}()")
+        shared_fields = [field for field in globals_ if models[field.type_name].entry is None]
+        processes = {field.name: models[field.type_name] for field in globals_ if models[field.type_name].entry is not None}
+        process_types = {spec.name for spec in processes.values()}
+        if len(shared_fields) != 1 or len(process_types) > 1:
+            raise SpecError(f"{path}: expected one shared object and at most one global process type")
+        local = not processes
+        if scenarios[0][0] is not None and not local:
+            raise SpecError(f"{path}: scenario globals must not contain processes")
+        slots = {name: name[:1].upper() + name[1:] for name in processes}
+        members = ["id :: ID"] + [f"{field.name} :: {field.type_name}" for field in globals_]
+        initializers = "\n".join(f"    initial_{field.name} <- new{field.type_name}" for field in globals_)
+        assignments = ", ".join(["id = identity", *(f"{field.name} = initial_{field.name}" for field in globals_)])
+        shared_field = shared_fields[0]
+        shared = SharedRoot(shared_field.type_name, shared_field.name)
+        shared_model = models[shared.type_name]
+        global_definition = (
+            f"{record('Global', members)}\n\n"
+            f"newGlobal :: Proof Global\n"
+            f"newGlobal = do\n"
+            f"    identity <- newID\n"
+            f"{initializers}\n"
+            f"    pure Global {{{assignments}}}"
+        )
+        shared_import = f"import {shared.type_name} ({shared.type_name}(..), new{shared.type_name})"
     scene_bodies, called_types, trace_slots = [], set(), set(slots.values())
     for name, section in scenarios:
         body, calls, local_processes, ref_imports = main_body(
-            section, processes, slots, shared_field,
-            models[shared_field.type_name], models, local, root_compiled)
+            section, processes, slots, shared, shared_model, models, local, root_compiled,
+            implicit_global=implicit_global)
         scene_bodies.append((name, body))
         called_types.update(calls)
         called_types.update(ref_imports)
@@ -1551,13 +1624,13 @@ def main_source(path, globals_, scenarios, models, template, replay_object, root
     validate_process_locals(active_processes, path, models)
     if local:
         process_import = "".join(f"import qualified {name}\n" for name in sorted(process_types))
-        scheduler = local_scheduler(shared_field)
+        scheduler = local_scheduler(shared)
         scheduler_state, complete_proc = "ScheduleState", "finishProc"
     else:
         process_type = next(iter(process_types))
         local_import = "Local(..), " if models[process_type].props else ""
         process_import = (f"import {process_type} ({local_import}{process_type}(..), completeProc, new{process_type})\n")
-        scheduler = legacy_scheduler(shared_field, process_type, slots)
+        scheduler = legacy_scheduler(shared, process_type, slots)
         scheduler_state, complete_proc = "Global", "completeProc"
 
     scenario_functions = ""
@@ -1580,23 +1653,23 @@ def main_source(path, globals_, scenarios, models, template, replay_object, root
         for method in (spec.methods if spec.entry is None else [spec.entry])
         for line in method.body)
     imports = []
-    if shared_field.type_name in called_types:
-        imports.append(f"import qualified {shared_field.type_name} as SharedObject")
+    if not implicit_global and shared.type_name in called_types:
+        imports.append(f"import qualified {shared.type_name} as SharedObject")
     imports.extend(f"import qualified {type_name} as {type_name}"
-                   for type_name in sorted(called_types - {shared_field.type_name}))
-    shared_import = "\n".join(imports) + ("\n" if imports else "")
-    main = template.substitute(shared_type=shared_field.type_name, shared_field=shared_field.name,
-                               shared_method_import=shared_import,
-                               process_import=process_import, global_record=record("Global", members),
-                               initializers=initializers, assignments=assignments,
+                   for type_name in sorted(called_types - {shared.type_name}))
+    shared_method_import = "\n".join(imports) + ("\n" if imports else "")
+    main = template.substitute(shared_type=shared.type_name,
+                               shared_import=shared_import,
+                               shared_method_import=shared_method_import,
+                               process_import=process_import,
+                               global_definition=global_definition,
                                scheduler_declarations=scheduler, scheduler_state=scheduler_state,
                                complete_proc=complete_proc, scenario_functions=scenario_functions,
                                scenario_names=json.dumps([name for name, _ in scene_bodies if name is not None]),
                                guard_import="guardAssertion, " if "guardAssertion " in body + scenario_functions else "",
                                trace_statements=trace_statements, body=body,
                                replay_object=json.dumps(shlex.quote(str(replay_object)), ensure_ascii=False))
-    return main, shared_field, active_processes
-
+    return main, shared, active_processes
 
 def executable_package(output_dir, modules):
     other_modules = ", ".join(sorted(set(modules) - {"Main"}))
@@ -1756,7 +1829,7 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
     models = {}
     if not entry.is_file():
         raise SpecError(f"{entry}: missing entry spec")
-    atomic_lines, globals_, scenarios = verification_sections(entry)
+    atomic_lines, globals_, entry_refs, scenarios = verification_sections(entry)
     scene_paths = {section.header.path for _, section in scenarios}
     local_types = {
         match[1]
@@ -1792,7 +1865,8 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
             raise SpecError(f"ambiguous type spelling for {name}: {sorted(spellings)}")
         canonical = next(iter(spellings), name)
         if (not re.fullmatch(r"[A-Z][A-Za-z0-9_]*", canonical)
-                or canonical in TYPES or canonical in ATOMIC_PRIMITIVES or canonical == "Main"):
+                or canonical in TYPES or canonical in ATOMIC_PRIMITIVES
+                or canonical in {"Main", "Global"}):
             raise SpecError(f"invalid or reserved model type: {canonical}")
         if canonical in renamed:
             raise SpecError(f"duplicate model type: {canonical}")
@@ -1802,9 +1876,35 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
         size = element_size(spec)
         if size is not None:
             register_string_type(name, size)
-    root_candidates = [field.type_name for field in globals_
-                       if field.type_name in models and models[field.type_name].entry is None]
-    root_name = root_candidates[0] if len(root_candidates) == 1 else None
+    canonical_types = {name.casefold(): name for name in models}
+    globals_ = [replace(field, type_name=canonical_types.get(field.type_name.casefold(), field.type_name))
+                for field in globals_]
+    process_globals = [field for field in globals_
+                       if not field.is_array and field.type_name in models
+                       and models[field.type_name].entry is not None]
+    process_field_names = {field.name for field in process_globals}
+    shared_globals = [field for field in globals_ if field.name not in process_field_names]
+    single_root = (not process_globals and len(shared_globals) == 1
+                   and not shared_globals[0].is_array
+                   and shared_globals[0].type_name in models
+                   and models[shared_globals[0].type_name].entry is None)
+    implicit_global = not process_globals and not single_root
+    if implicit_global:
+        if not shared_globals:
+            raise SpecError(f"{entry}: globals must declare at least one shared field")
+        if "Global" in models:
+            raise SpecError(f"{entry}: Global is reserved for the implicit shared state")
+        models["Global"] = Model("Global", list(shared_globals), [], None, refs=entry_refs)
+        root_name = "Global"
+    else:
+        root_candidates = [field.type_name for field in globals_
+                           if field.type_name in models and models[field.type_name].entry is None]
+        root_name = root_candidates[0] if len(root_candidates) == 1 else None
+        if entry_refs:
+            if root_name is None:
+                raise SpecError(f"{entry}: refs require a unique shared root")
+            root_spec = models[root_name]
+            models[root_name] = replace(root_spec, refs=(*root_spec.refs, *entry_refs))
     register_refs(models, root_name)
     atomic_types = atomic_registry(atomic_lines, models)
     value_constructors = set()
@@ -1816,7 +1916,7 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
                     if (name in models and models[name].entry is None
                             and models[name].alias_size is None and models[name].variants is None):
                         value_constructors.add(name)
-    needed = {field.type_name for field in globals_} | local_types
+    needed = ({"Global"} if implicit_global else {field.type_name for field in globals_}) | local_types
     todo = list(needed)
     for name in value_constructors:
         if name not in needed:
@@ -1868,7 +1968,8 @@ def translate(source_dir, output_dir, template_dir, build_executable=False, veri
                 raise SpecError(f"{name}: global access requires a unique path from the root {root_name}")
             root_compiled.add(name)
     template = Template((template_dir / "Main.hs.in").read_text(encoding="utf-8"))
-    main, shared, processes = main_source(entry, globals_, scenarios, models, template, source_dir, root_compiled)
+    main, shared, processes = main_source(entry, globals_, scenarios, models, template, source_dir,
+                                          root_compiled, implicit_global=implicit_global)
     points = {line: number for number, line in enumerate(
         (line for spec in models.values() for method in [*spec.methods, *([spec.entry] if spec.entry else [])] for line in method.body
          if re.fullmatch(r"IF\s+(.+):", line.text)), 1)}

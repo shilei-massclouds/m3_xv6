@@ -8,7 +8,7 @@ import qualified Prelude
 import Control.Monad (unless)
 import Data.Function (on)
 import Data.List (isPrefixOf, isSuffixOf, nubBy, stripPrefix)
-import ${shared_type} (${shared_type}(..), new${shared_type})
+${shared_import}
 ${shared_method_import}import Primitives.ID (ID, newID)
 import Primitives.IntToken
 import qualified Primitives.AtomicBool as Atomic
@@ -25,13 +25,7 @@ import GHC.Clock (getMonotonicTimeNSec)
 import Verification.Paths (Paths, checkTraces, chooseStep, ${guard_import}onPath, stopAtLimit, stopWaiting, traceTasks)
 import qualified Verification.Steps as VM
 
-${global_record}
-
-newGlobal :: Proof Global
-newGlobal = do
-    identity <- newID
-${initializers}
-    pure Global {${assignments}}
+${global_definition}
 
 ${scheduler_declarations}
 

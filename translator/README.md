@@ -289,7 +289,14 @@ to the object's `.spec` files: `<OBJ>/__verify__.spec` contains its positive
 contract, while `<OBJ>/tests/*.spec` contains intentionally invalid scenarios.
 
 Globals support one shared root object and one process type, with any number
-of instances. START must immediately precede JOIN with the same targets.
+of instances. A single shared object keeps the direct root-object form.
+Multiple shared fields (including object lists such as `root_dirents: [Dentry]`)
+are collected into an implicit Haskell `Global` record with one field per
+`globals:` entry; methods and `main()` address them directly as
+`global.file_table`, `global.inode_table`, and so on. An optional `refs:`
+section after `globals:` declares references into an implicit global list, for
+example `DentryRef: ListItemRef<Dentry, self.root_dirents, Int>`. START must
+immediately precede JOIN with the same targets.
 Properties can contain nonrecursive composite objects at fixed receiver paths;
 object-valued parameters/returns, arbitrary object aliases, and locally
 constructed composite objects are not supported. Process locals remain

@@ -248,6 +248,26 @@ main():
             "reference owner Group has no unique path from Root",
         )
 
+    def test_multiple_globals_use_implicit_container(self):
+        files = {
+            "item.spec": ITEM,
+            "__verify__.spec": """\
+globals:
+    left: Item = newItem()
+    right: Item = newItem()
+    items: [Item] = newList(2, newItem())
+
+refs:
+    ItemRef: ListItemRef<Item, self.items, Int>
+
+main():
+    let value = global.left.value
+    ensures(value == value)
+""",
+        }
+        result = self.translate(files)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_supported_list_forms_translate(self):
         files = spec_files(
             "newList(2, [newItem(newInt(), 1, False), newItem(newInt(), 2, True)])"
