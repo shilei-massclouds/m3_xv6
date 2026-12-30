@@ -714,7 +714,7 @@ def initialized_props(props, models):
                 else:
                     args = constructor_args(homogeneous)
                     if not args:
-                        value = f"sequence [{element.name}.new{element.name} | _ <- [1 .. {prop.array_count}]]"
+                        value = f"sequence (replicate {prop.array_count} {element.name}.new{element.name})"
                     else:
                         action = compiled_action(homogeneous)
                         value = f"sequence (replicate {prop.array_count} ({action}))"
@@ -932,15 +932,23 @@ def object_source(spec, models, points, processes=(), shared=None, atomic_types=
         exported.extend(f"{spec.name}.{name}" for name in names)
     exports = ", ".join(exported)
     control_import = ""
+    methods_text = "\n".join(methods)
+    record_text = (f"{record(spec.name, members)}\n\nnew{spec.name} :: Proof {spec.name}\nnew{spec.name} = do\n"
+                   f"    identity <- newID\n{initializers}    pure {spec.name} {{{fields_text}}}\n\n"
+                   + with_constructor + program_block)
+    body_text = record_text + methods_text
+    path_items = []
+    if methods:
+        path_items.append("Paths")
+    if "guardAssertion" in code or "guardAssertion" in methods_text:
+        path_items.append("guardAssertion")
+    paths_import = (f"import Verification.Paths ({', '.join(path_items)})\n" if path_items else "")
+    steps_import = "import Verification.Steps\n" if (not local_only or "Value" in body_text or "Step" in body_text) else ""
     return (f"{{-# LANGUAGE OverloadedRecordDot #-}}\n\nmodule {spec.name} ({exports}) where\n\n{IMPORTS}\n"
             + import_lines
             + control_import
-            + "import Verification.Paths (Paths, guardAssertion)\nimport Verification.Steps\n\n"
-            + f"{record(spec.name, members)}\n\nnew{spec.name} :: Proof {spec.name}\nnew{spec.name} = do\n"
-            + f"    identity <- newID\n{initializers}    pure {spec.name} {{{fields_text}}}\n\n"
-            + with_constructor
-            + program_block
-            + "\n".join(methods)), compiler.entry_points
+            + paths_import + steps_import + "\n"
+            + body_text), compiler.entry_points
 
 
 def process_source(spec, shared, models, entry_point):
@@ -2059,7 +2067,9 @@ def main_source(path, globals_, scenarios, models, template, replay_object, root
     imports.extend(f"import qualified {type_name} as {type_name}"
                    for type_name in sorted(called_types - {shared.type_name}))
     shared_method_import = "\n".join(imports) + ("\n" if imports else "")
+    id_import = "ID" if implicit_global else "ID, newID"
     main = template.substitute(shared_type=shared.type_name,
+                               id_import=id_import,
                                shared_import=shared_import,
                                shared_method_import=shared_method_import,
                                process_import=process_import,
@@ -2069,6 +2079,7 @@ def main_source(path, globals_, scenarios, models, template, replay_object, root
                                scenario_names=json.dumps([name for name, _ in scene_bodies if name is not None]),
                                guard_import="guardAssertion, " if "guardAssertion " in body + scenario_functions else "",
                                trace_statements=trace_statements, body=body,
+                               max_steps_param="maxSteps" if "maxSteps" in body + scenario_functions else "_maxSteps",
                                replay_object=json.dumps(shlex.quote(str(replay_object)), ensure_ascii=False))
     return main, shared, active_processes
 
